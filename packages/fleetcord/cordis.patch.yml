@@ -1,0 +1,4 @@
+# fleetcord bundle patch: inserts the command center into a profile's layer stack.
+- insert:
+    - id: fleetcord
+      name: 'fleetcord'

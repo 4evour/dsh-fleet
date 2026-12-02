@@ -1,0 +1,34 @@
+# Runtime state, ledgers and logs never belong in git.
+state/
+logs/
+*.jsonl
+*.log
+.tmp/
+*.tmp
+
+# Local config / credentials
+.env
+.env.*
+*.pem
+*.key
+config.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+build-staging/
+packages/fleetcord/build/
+packages/fleetcord/*.tgz
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

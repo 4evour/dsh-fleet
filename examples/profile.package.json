@@ -1,0 +1,10 @@
+{
+  "name": "my-dsh-profile",
+  "private": true,
+  "dependencies": {
+    "fleetcord": "file:../fleetcord/packages/fleetcord"
+  },
+  "dsh": {
+    "bundles": ["fleetcord"]
+  }
+}

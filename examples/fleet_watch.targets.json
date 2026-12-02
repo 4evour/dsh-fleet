@@ -1,0 +1,14 @@
+{
+  "workspaces": [
+    {
+      "name": "web",
+      "path": "D:\\work\\repo-a",
+      "mrs": [{ "project": "acme/web", "iid": "12" }]
+    },
+    {
+      "name": "api",
+      "path": "D:\\work\\repo-b",
+      "mrs": [{ "project": "acme/api", "iid": "34" }]
+    }
+  ]
+}

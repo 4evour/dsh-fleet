@@ -1,0 +1,22 @@
+{
+  "core": {
+    "home": "~/.dsh/fleetcord"
+  },
+  "runner": {
+    "kind": "dsh",
+    "dsh_home": "~/.dsh",
+    "sessions_dir": "~/.dsh/sessions"
+  },
+  "tracker": {
+    "kind": "gitlab",
+    "url": "https://gitlab.example.com",
+    "token_env": "GITLAB_TOKEN",
+    "token_file": "",
+    "repos": [],
+    "review_signatures": []
+  },
+  "review": {
+    "dir": "",
+    "api_key_env": "FLEET_REVIEW_API_KEY"
+  }
+}

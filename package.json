@@ -1,0 +1,12 @@
+{
+  "name": "fleetcord-repo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fleet control plane: task cards, events and a CLI for long-running coding agents.",
+  "license": "MIT",
+  "scripts": {
+    "test:py": "python -m pytest tools/tests -q",
+    "test:bundle": "node --test \"packages/fleetcord/tests/*.test.mjs\"",
+    "check:bundle": "node packages/fleetcord/scripts/build.mjs --check"
+  }
+}
