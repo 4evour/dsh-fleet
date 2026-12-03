@@ -1,10 +1,35 @@
-## 变更说明
+## Summary
 
-<!-- 一句话说清改了什么、为什么；关联 issue：Fixes #12 / Refs #12 -->
+<!-- 2–4 sentences: what changed, why, and the user-visible effect.
+     Link the issue here or in Related: Closes #12 / Refs #12. -->
+
+## Changes
+
+<!-- One bullet per changed file, or per tightly related group.
+     Describe the behavior, not just the path. Include deleted files and generated artifacts. -->
 
 -
 
-## 生效清单（必填）
+## Verification
+
+<!-- Commands + actual results. "Fixed" without evidence is not accepted.
+     For docs-only changes, say which commands are not applicable and why. -->
+
+| Command | Result |
+|---|---|
+| `python -m pytest tools/tests -q` | |
+| `npm run test:bundle` | |
+| `node packages/fleetcord/scripts/build.mjs --check` | |
+| `git diff --check` | |
+| `python tools/fleet_targets.py validate examples/targets.example.json --json` | |
+
+Sanitization scan result:
+
+```text
+
+```
+
+## 生效清单
 
 合并 ≠ 生效。按实际改动勾选；**不涉及**也要勾，并在「证据」里写命令、输出或操作记录。不要只勾不写证据。
 
@@ -21,10 +46,10 @@
 
 ### ② bundle 源码（`packages/fleetcord/src/**`、briefing 源文档）
 
-- [ ] 涉及 —— 已跑 `node scripts/build.mjs --check`；已重装 bundle；已完全退出并重启 DSH
+- [ ] 涉及 —— 已跑 `node packages/fleetcord/scripts/build.mjs --check`；已 `--sync` 重建 bundle；已完全退出并重启 DSH
 - [ ] 不涉及
 
-证据（`--check` 输出 / 重装步骤 / 重启后面板）：
+证据（`--check` 输出 / 重建步骤 / 重启后面板）：
 
 ```text
 
@@ -52,16 +77,22 @@
 
 ```
 
-## 验证
+## 脱敏检查
 
-- [ ] `python -m pytest tools/tests -q`（exit 0）
-- [ ] `node packages/fleetcord/scripts/build.mjs --check`（exit 0；未改 bundle 可写「不适用」）
-- [ ] `git diff --check`（exit 0）
-- [ ] `python tools/fleet_targets.py validate examples/targets.example.json --json`（exit 0）
-- [ ] 脱敏自查：无内网域名 / 内网 IP、内部路径、真实 session UUID、真实项目号、内部系统名、真实用户名、密钥形状
+- [ ] 无 token / 密钥 / `.env` 内容（本仓库不接收任何凭据）
+- [ ] 无内网域名 / 内网 IP / 内部 GitLab 地址
+- [ ] 无本机业务仓真实路径、内部系统名、真实用户名
+- [ ] 无真实 session UUID、真实项目号 / MR 号
+- [ ] 未提交 `state/`、`targets.json`、日志、`*.jsonl`
 
-## 评审提示
+扫描命令（无输出 = 干净；`grep` 无匹配时退出码为 1）：
 
-- 运行时配置只存在本地 state，**不要**把真实 `targets.json`、`state/`、日志或凭据放进 PR。
-- 改动模板时，请说明使用者的迁移动作（新增字段的默认值、是否需要 `init --force`）。
-- 流程全文见 [`docs/change-flow.md`](docs/change-flow.md)。
+```bash
+git diff main...HEAD | grep -nEi 'glpat-|ghp_|github_pat_|sk-[A-Za-z0-9]|AKIA|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY'
+```
+
+## Related
+
+<!-- Closes #12 when the PR completes the issue; Refs #12 when it is only related. -->
+
+Closes #
