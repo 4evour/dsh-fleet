@@ -1,3 +1,11 @@
+---
+name: Bug report
+about: Report a reproducible defect with expected and actual behavior
+title: ""
+labels: ""
+assignees: ""
+---
+
 <!--
 Bug report.
 

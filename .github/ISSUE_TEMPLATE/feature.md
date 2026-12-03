@@ -1,3 +1,11 @@
+---
+name: Feature request
+about: Propose a scoped change with verifiable acceptance criteria
+title: ""
+labels: ""
+assignees: ""
+---
+
 <!--
 Feature request / work item.
 
