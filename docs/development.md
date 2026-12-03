@@ -222,7 +222,7 @@ Sanitization scan over the PR diff (no output = clean; `grep` exits 1 when it fi
 
 ```bash
 git diff main...HEAD | grep -nEi \
-  'glpat-|ghp_|github_pat_|sk-[A-Za-z0-9]|AKIA|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY'
+  'glpat-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'
 git diff main...HEAD | grep -nEi \
   '([0-9]{1,3}\.){3}[0-9]{1,3}|[A-Za-z0-9-]+\.(corp|internal|local)|/Users/|[A-Z]:\\Users\\'
 git diff main...HEAD | grep -nE 'session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'

@@ -31,9 +31,10 @@ fleetd brief
 ```bash
 # 模板 -> 本机运行态（已存在时拒绝覆盖）
 python tools/fleet_targets.py validate examples/targets.example.json
-python tools/fleet_targets.py init \
-  --dest "$DSH_HOME/fleetcord/state/fleet_watch/targets.json"
+python tools/fleet_targets.py init
 ```
+
+`init` 默认写到 `fleetd watch` 实际读取的同一路径（`FLEET_WORKSPACES_FILE` 优先，其次 `FLEET_WORKSPACE` / `core.workspace` / `FLEET_HOME` 回落）。只有在你明确要让 watch 读一个自定义 registry 时，才用 `--dest`，并同时设置 `FLEET_WORKSPACES_FILE` 指向同一路径。
 
 结构（全部字段见 [examples/README.md](../examples/README.md)）：
 

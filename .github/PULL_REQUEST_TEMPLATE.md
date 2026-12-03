@@ -88,7 +88,7 @@ Sanitization scan result:
 扫描命令（无输出 = 干净；`grep` 无匹配时退出码为 1）：
 
 ```bash
-git diff main...HEAD | grep -nEi 'glpat-|ghp_|github_pat_|sk-[A-Za-z0-9]|AKIA|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY'
+git diff main...HEAD | grep -nEi 'glpat-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'
 ```
 
 ## Related
