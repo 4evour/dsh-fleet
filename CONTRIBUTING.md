@@ -32,6 +32,7 @@ python tools/fleet_targets.py validate examples/targets.example.json
 ```
 
 完整流程（issue → 分支 → PR → review → 合并 → 按生效清单执行）见 [docs/change-flow.md](docs/change-flow.md)。
+给人和 agent 的开发手册（仓库结构、提交规范、验证命令、PR 要求、发布与脱敏红线）见 [docs/development.md](docs/development.md)。
 
 bundle 侧：
 

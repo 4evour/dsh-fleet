@@ -87,7 +87,7 @@ tools/
   fleet_adapters/       Tracker 适配器（v0.1：只读 GitLab）
   tests/                pytest（全部合成 fixture）
 examples/               最小配置、profile 片段、targets 模板
-docs/                   编排协议、操作手册、总监工简报、变更流程
+docs/                   编排协议、操作手册、总监工简报、变更流程、开发手册
 ```
 
 ## 配置
