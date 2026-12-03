@@ -22,6 +22,7 @@ TOOLS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
 import fleet_targets  # noqa: E402
+from fleet_adapters import gitlab as gitlab_adapter  # noqa: E402
 
 TEMPLATE = TOOLS.parent / "examples" / "targets.example.json"
 
@@ -199,6 +200,40 @@ class FleetTargetsTest(unittest.TestCase):
             {"workspaces": [_workspace(mrs=[{"project": "acme/web", "iid": 12}])]}
         )
         self.assertEqual(result["errors"], [])
+
+    def test_iid_must_be_raw_ascii_digits(self):
+        for value in (" 12", "12 ", "²", "1²", "+12", "12.0", "١٢"):
+            result = fleet_targets.validate_targets(
+                {"workspaces": [_workspace(mrs=[{"project": "acme/web", "iid": value}])]}
+            )
+            self.assertTrue(result["errors"], "iid=%r should fail" % (value,))
+
+    def test_string_iid_is_normalised_for_the_watch_spec(self):
+        data = {
+            "workspaces": [
+                _workspace(mrs=[{"project": "acme/web", "iid": "0012"}])
+            ]
+        }
+        result = fleet_targets.validate_targets(data)
+        self.assertEqual(result["errors"], [])
+        iid = data["workspaces"][0]["mrs"][0]["iid"]
+        self.assertEqual(iid, 12)
+        parsed = gitlab_adapter.parse_object("mr=%s!%s" % ("acme/web", iid))
+        self.assertEqual(parsed["iid"], "12")
+        self.assertEqual(parsed["object"], "mr:acme/web!12")
+
+    def test_init_writes_normalised_iid(self):
+        template = self.write(
+            "template.json",
+            {"workspaces": [_workspace(mrs=[{"project": "acme/web", "iid": "0012"}])]},
+        )
+        dest = self.root / "state" / "fleet_watch" / "targets.json"
+        code, _ = self.run_cli(
+            ["init", "--template", str(template), "--dest", str(dest), "--json"]
+        )
+        self.assertEqual(code, 0)
+        on_disk = json.loads(dest.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["workspaces"][0]["mrs"][0]["iid"], 12)
 
     def test_duplicate_mr_is_a_warning(self):
         mrs = [

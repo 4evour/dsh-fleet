@@ -50,6 +50,10 @@ ALIAS_OR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)+\Z")
 PLACEHOLDER_RE = re.compile(r"^<[^<>\r\n\0]+>\Z")
 DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+# The watch consumer formats this value into `mr=<project>!<iid>` and
+# `gitlab.parse_object` accepts ASCII digits only. Keep the contract identical
+# here so a registry cannot validate while the watcher rejects the same value.
+IID_RE = re.compile(r"[0-9]+\Z")
 
 
 def _is_number(value):
@@ -156,12 +160,18 @@ def _validate_alias_field(ws, where, field, required, errors, warnings):
 
 
 def _validate_iid(value):
+    """Return the canonical positive int, or ``None``.
+
+    Strings must be raw ASCII digits: ``" 12"`` would survive validation but
+    ``gitlab.parse_object`` would reject the ``mr=...! 12`` spec built from it.
+    Unicode digits such as ``"²"`` are rejected instead of reaching ``int()``.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
+    if isinstance(value, str) and IID_RE.fullmatch(value):
+        number = int(value)
         return number if number > 0 else None
     return None
 
@@ -194,7 +204,14 @@ def _validate_mrs(ws, where, seen_mrs, errors, warnings):
             project = None
         iid = _validate_iid(mr.get("iid"))
         if iid is None:
-            errors.append("%s.iid: 必填，且必须是正整数（字符串或数字）" % mr_where)
+            errors.append(
+                "%s.iid: 必填，且必须是正整数（仅 ASCII 数字；不接受空格或全角/上标数字）"
+                % mr_where
+            )
+        elif not isinstance(mr.get("iid"), int):
+            # Normalise `"12"` / `"0012"` to `12` so `init` writes the exact
+            # value `_watch_specs` will format into the MR object spec.
+            mr["iid"] = iid
         if project is None or iid is None:
             continue
         key = (project, iid)
@@ -468,18 +485,20 @@ def _cmd_init(args):
         _emit(result, args.json)
         return 1
 
-    checked = validate_file(template)
-    result["workspaces"] = checked["workspaces"]
-    result["warnings"] = checked["warnings"]
-    if not checked["ok"]:
-        result["errors"] = ["模板校验失败"] + checked["errors"]
-        _emit(result, args.json)
-        return 1
-
     try:
         data = load_targets(template)
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         result["errors"].append("读取模板失败：%s" % exc)
+        _emit(result, args.json)
+        return 1
+
+    # Validate and write the same object: validation normalises values (for
+    # example string iids) and the file must contain exactly what was checked.
+    checked = validate_targets(data)
+    result["workspaces"] = checked["workspaces"]
+    result["warnings"] = checked["warnings"]
+    if checked["errors"]:
+        result["errors"] = ["模板校验失败"] + checked["errors"]
         _emit(result, args.json)
         return 1
 
