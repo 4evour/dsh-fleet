@@ -25,6 +25,14 @@ python -m pip install zstandard pytest
 python -m pytest tools/tests -q
 ```
 
+常驻 watch 的运行时配置模板也要一起校验（真实 `targets.json` 只在本地 state，不进仓库）：
+
+```bash
+python tools/fleet_targets.py validate examples/targets.example.json
+```
+
+完整流程（issue → 分支 → PR → review → 合并 → 按生效清单执行）见 [docs/change-flow.md](docs/change-flow.md)。
+
 bundle 侧：
 
 ```bash
@@ -36,11 +44,13 @@ npm test          # node --test
 
 ## 提交前
 
-1. `python -m py_compile tools/fleetd.py tools/fleet_events.py tools/fleet_adapters/gitlab.py`
+1. `python -m py_compile tools/fleetd.py tools/fleet_events.py tools/fleet_adapters/gitlab.py tools/fleet_targets.py`
 2. `python -m pytest tools/tests -q`
-3. `cd packages/fleetcord && node scripts/build.mjs --check`
-4. 如果改了 `src/` 或 `docs/briefing-commander.md`：跑 `node scripts/build.mjs --sync`，把 `lib/`、`client/` 一起提交。
-5. 自查泄漏：密钥前缀、内网网段、内部 GitLab 域名、本机业务仓路径、真实 session id、真实需求单号应为 0（合成占位除外）。
+3. `python tools/fleet_targets.py validate examples/targets.example.json --json`
+4. `cd packages/fleetcord && node scripts/build.mjs --check`
+5. 如果改了 `src/` 或 `docs/briefing-commander.md`：跑 `node scripts/build.mjs --sync`，把 `lib/`、`client/` 一起提交。
+6. 自查泄漏：密钥前缀、内网网段、内部 GitLab 域名、本机业务仓路径、真实 session id、真实需求单号应为 0（合成占位除外）。
+7. 改了 `tools/` 或 `packages/fleetcord/src/` 时，PR 里按 `.github/PULL_REQUEST_TEMPLATE.md` 勾「生效清单」：需要重启 watch / 重装 bundle / 本地重新 init 的，写清执行证据。
 
 ## 代码风格
 
