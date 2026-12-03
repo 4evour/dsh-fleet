@@ -29,21 +29,25 @@ fleetd brief
 `overview` 只借登记表取显示名；不登记就按卡片 `workspace` 分组。
 
 ```bash
-mkdir -p "$DSH_HOME/fleetcord/state/fleet_watch"
-cp examples/fleet_watch.targets.json \
-   "$DSH_HOME/fleetcord/state/fleet_watch/targets.json"
+# 模板 -> 本机运行态（已存在时拒绝覆盖）
+python tools/fleet_targets.py validate examples/targets.example.json
+python tools/fleet_targets.py init \
+  --dest "$DSH_HOME/fleetcord/state/fleet_watch/targets.json"
 ```
 
-结构：
+结构（全部字段见 [examples/README.md](../examples/README.md)）：
 
 ```json
-{"workspaces": [
-  {"name": "web", "path": "D:\\work\\repo-a",
-   "mrs": [{"project": "acme/web", "iid": "12"}]}
+{"stale_minutes": 20,
+ "workspaces": [
+  {"name": "web", "path": "<absolute-path>", "session": "<alias-or-id>",
+   "worker": "<worker-alias>",
+   "mrs": [{"project": "acme/web", "iid": "12"}],
+   "notify": "lead", "heartbeat_minutes": 10}
 ]}
 ```
 
-`mrs` 只用于把卡片关联到外部对象（MR 评审/pipeline）；Tracker 未配置时这些字段静默跳过。
+`mrs` 只用于把卡片关联到外部对象（MR 评审/pipeline）；Tracker 未配置时这些字段静默跳过。`notify` / `heartbeat_minutes` 是预留字段：当前公开版用 `fleetd watch --notify <alias>` 指定推送目标。
 
 ## 2. 派发
 
