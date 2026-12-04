@@ -1,0 +1,295 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)))
+const bundle = readFileSync(join(packageRoot, 'client', 'client.js'), 'utf8')
+
+/** Evaluate the built lazy-CJS client bundle against a minimal browser stub. */
+function loadClient() {
+  let exports
+  const listeners = []
+  const ReactStub = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    Component: class {
+      constructor(props) { this.props = props; this.state = {} }
+    },
+    useState: (initial) => [initial, () => {}],
+    useEffect: () => {},
+    useCallback: (callback) => callback,
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+    useRef: (initial) => ({ current: initial }),
+  }
+  const requireStub = (id) => {
+    if (id === 'react') return ReactStub
+    throw new Error('unexpected require: ' + id)
+  }
+  const browserWindow = {
+    __ModuleLoader__: { load: ({ id, factory }) => { exports = factory(requireStub); exports.__id = id } },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    setTimeout: (callback) => { callback(); return 0 },
+    addEventListener: (type, handler, capture) => listeners.push({ type, handler, capture }),
+    removeEventListener: (type, handler) => {
+      const index = listeners.findIndex((row) => row.type === type && row.handler === handler)
+      if (index >= 0) listeners.splice(index, 1)
+    },
+  }
+  const documentStub = {
+    getElementById: () => null,
+    createElement: () => ({ id: '', style: {}, textContent: '' }),
+    head: { appendChild: () => {} },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  // The bundle is a plain script: window/document/localStorage are its globals.
+  new Function('window', 'document', 'localStorage', bundle)(browserWindow, documentStub, browserWindow.localStorage)
+  return { exports, listeners }
+}
+
+const { exports: client } = loadClient()
+const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview } = client.__internals
+
+/** One click target with a link/chip element and an optional session seat. */
+function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor' }) {
+  const sessionSeat = {
+    getAttribute: (name) => (name === 'data-conversation-session' ? sessionId : null),
+    closest: () => null,
+    textContent: '',
+    parentElement: null,
+  }
+  const panelRoot = { textContent: '', parentElement: null, getAttribute: () => null, closest: () => null }
+  const anchor = {
+    textContent: path,
+    parentElement: null,
+    getAttribute: (name) => (name === 'href' ? path : null),
+    closest: (selector) => (selector === '[data-conversation-session]' ? sessionSeat : null),
+  }
+  const chip = {
+    textContent: path.split(/[\\/]/).pop(),
+    parentElement: null,
+    getAttribute: (name) => (name === 'title' ? path : null),
+    closest: () => null,
+  }
+  const holder = {
+    textContent: '',
+    parentElement: null,
+    getAttribute: (name) => (name === 'data-file-path' ? path : null),
+    closest: () => null,
+  }
+  const target = {
+    textContent: path,
+    parentElement: null,
+    getAttribute: () => null,
+    closest(selector) {
+      if (selector === '[data-fleet-panel="root"]') return inPanel ? panelRoot : null
+      if (selector === '[data-conversation-session]') return sessionSeat
+      if (selector === 'a[href]') return kind === 'anchor' ? anchor : null
+      if (selector === 'code') return null
+      if (selector === '[data-file-path], [data-path], [data-resource-path]') return kind === 'attribute' ? holder : null
+      if (selector === 'button, [role="button"], [role="link"]') return kind === 'chip' ? chip : null
+      return null
+    },
+  }
+  return target
+}
+
+test('client bundle exports the plugin entry points', () => {
+  assert.equal(client.__id, 'fleetcord')
+  assert.equal(client.name, 'fleetcord')
+  assert.deepEqual(client.inject, ['slots', 'layout', 'sessions'])
+  assert.equal(typeof client.apply, 'function')
+  assert.equal(typeof client.__internals, 'object')
+})
+
+test('hasSidebarSurface only reports a mounted surface for the clicked session', () => {
+  assert.equal(hasSidebarSurface(undefined, 'session-a'), false)
+  assert.equal(hasSidebarSurface({}, 'session-a'), false)
+  assert.equal(hasSidebarSurface({ screen: () => undefined }, 'session-a'), false)
+  assert.equal(hasSidebarSurface({ screen: () => ({ sessionId: 'session-a' }) }, 'session-a'), false, 'no surface object')
+  assert.equal(hasSidebarSurface({ screen: () => ({ sessionId: 'session-a', surface: {} }) }, 'session-a'), true)
+  assert.equal(hasSidebarSurface({ screen: () => ({ sessionId: 'session-a', surface: {} }) }, 'session-b'), false)
+  // Session ids match across the `session-<uuid>` and bare <uuid> spellings.
+  assert.equal(hasSidebarSurface({ screen: () => ({ sessionId: 'session-abc', surface: {} }) }, 'abc'), true)
+  assert.equal(hasSidebarSurface({ screen: () => { throw new Error('boom') } }, 'session-a'), false)
+  assert.equal(hasSidebarSurface({ mountedSurface: () => ({}) }, 'session-a'), true)
+  assert.equal(hasSidebarSurface({ mountedSurface: () => undefined }, 'session-a'), false)
+})
+
+test('a click with no host surface opens the Fleet preview fallback', () => {
+  const opened = []
+  const took = fileLinkClick(fakeTarget({ path: 'D:/repo/docs/report.md' }), {
+    sidebarRight: undefined,
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, true)
+  assert.deepEqual(opened, ['D:/repo/docs/report.md'])
+})
+
+test('a click with a mounted host surface is left to the host (native behavior)', () => {
+  const opened = []
+  const sidebarRight = { screen: () => ({ sessionId: 'session-a', surface: {} }) }
+  const took = fileLinkClick(fakeTarget({ path: 'D:/repo/docs/report.md', sessionId: 'session-a' }), {
+    sidebarRight,
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, false)
+  assert.deepEqual(opened, [])
+})
+
+test('a surface for another session still falls back (host cannot serve that file)', () => {
+  const opened = []
+  const sidebarRight = { screen: () => ({ sessionId: 'session-a', surface: {} }) }
+  const took = fileLinkClick(fakeTarget({ path: 'D:/repo/docs/report.md', sessionId: 'session-b' }), {
+    sidebarRight,
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, true)
+  assert.deepEqual(opened, ['D:/repo/docs/report.md'])
+})
+
+test('clicks outside the Fleet panel are never intercepted', () => {
+  const opened = []
+  const took = fileLinkClick(fakeTarget({ path: 'D:/repo/docs/report.md', inPanel: false }), {
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, false)
+  assert.deepEqual(opened, [])
+})
+
+test('file chips and data-path elements resolve through attributes, not labels', () => {
+  const fromChip = []
+  fileLinkClick(fakeTarget({ path: '@D:/repo/state/report.md', kind: 'chip' }), {
+    openPreview: (path) => fromChip.push(path),
+  })
+  assert.deepEqual(fromChip, ['D:/repo/state/report.md'])
+
+  const fromAttribute = []
+  fileLinkClick(fakeTarget({ path: 'D:/repo/docs/spec.md', kind: 'attribute' }), {
+    openPreview: (path) => fromAttribute.push(path),
+  })
+  assert.deepEqual(fromAttribute, ['D:/repo/docs/spec.md'])
+})
+
+test('non-file clicks are ignored', () => {
+  const opened = []
+  const took = fileLinkClick(fakeTarget({ path: 'not a path' }), {
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, false)
+  assert.deepEqual(opened, [])
+})
+
+test('decodeReferenceLabel accepts references and strips host location suffixes', () => {
+  assert.equal(decodeReferenceLabel('@docs/report.md'), 'docs/report.md')
+  assert.equal(decodeReferenceLabel('@"docs/a b.md"'), 'docs/a b.md')
+  assert.equal(decodeReferenceLabel('docs/report.md:12'), 'docs/report.md')
+  assert.equal(decodeReferenceLabel('docs/report.md:12:5'), 'docs/report.md')
+  assert.equal(decodeReferenceLabel('docs/report.md#L12-L20'), 'docs/report.md')
+  assert.equal(decodeReferenceLabel('复制完整路径'), '复制完整路径')
+  assert.equal(decodeReferenceLabel(''), '')
+})
+
+test('looksLikeFilePath only accepts path-shaped values', () => {
+  assert.equal(looksLikeFilePath('docs/report.md'), true)
+  assert.equal(looksLikeFilePath('D:/repo/docs/report.md'), true)
+  assert.equal(looksLikeFilePath('report.md'), false)
+  assert.equal(looksLikeFilePath('复制完整路径'), false)
+  assert.equal(looksLikeFilePath(''), false)
+})
+
+test('openFleetPreview renders markdown for .md files', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, text: async () => '# 标题\n\n**粗体** 与 `code`' })
+  try {
+    const shown = []
+    openFleetPreview('/srv/work/docs/report.md', (preview) => shown.push(preview))
+    assert.equal(shown[0].kind, 'loading')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(shown.at(-1).kind, 'markdown')
+    assert.match(shown.at(-1).text, /# 标题/)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('openFleetPreview keeps raw text for non-markdown files', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, text: async () => 'plain body' })
+  try {
+    const shown = []
+    openFleetPreview('/srv/work/notes.txt', (preview) => shown.push(preview))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(shown.at(-1).kind, 'text')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('openFleetPreview refuses non-absolute paths without touching fetch', async () => {
+  const original = globalThis.fetch
+  let fetched = false
+  globalThis.fetch = async () => { fetched = true; return { ok: true, text: async () => '' } }
+  try {
+    const shown = []
+    openFleetPreview('docs/report.md', (preview) => shown.push(preview))
+    assert.equal(shown.at(-1).kind, 'message')
+    assert.match(shown.at(-1).message, /不是绝对路径/)
+    assert.equal(fetched, false)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('a late preview response does not reopen a closed drawer', async () => {
+  const original = globalThis.fetch
+  let release
+  globalThis.fetch = () => new Promise((resolve) => { release = resolve })
+  try {
+    const shown = []
+    openFleetPreview('/srv/work/a.md', (preview) => shown.push(preview))
+    client.__internals.closeFleetPreview()
+    release({ ok: true, text: async () => 'late body' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(shown.some((preview) => preview.kind === 'markdown' || preview.kind === 'text'), false,
+      'a response that lands after close must not replace the drawer')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('renderMarkdown renders headings, emphasis, code and safe links', () => {
+  const html = renderMarkdown('# 标题\n\n**粗体** 和 `code`\n\n- 一项\n\n[文档](https://example.com/a.md)')
+  assert.match(html, /<h1>标题<\/h1>/)
+  assert.match(html, /<strong>粗体<\/strong>/)
+  assert.match(html, /<code>code<\/code>/)
+  assert.match(html, /<ul><li>一项<\/li><\/ul>/)
+  assert.match(html, /<a href="https:\/\/example.com\/a.md" target="_blank" rel="noopener noreferrer">文档<\/a>/)
+})
+
+test('renderMarkdown escapes raw HTML and drops unsafe link targets', () => {
+  const html = renderMarkdown('<script>alert(1)</script>\n\n[x](javascript:alert(1))')
+  assert.doesNotMatch(html, /<script>/)
+  assert.match(html, /&lt;script&gt;/)
+  assert.doesNotMatch(html, /href="javascript:/)
+})
+
+test('renderMarkdown escapes fenced code and keeps it verbatim', () => {
+  const html = renderMarkdown('```ts\nconst x = "<b>"\n```')
+  assert.match(html, /<pre><code class="language-ts">/)
+  assert.match(html, /const x = &quot;&lt;b&gt;&quot;/)
+})
+
+test('apply registers the file-link fallback effect', () => {
+  const labels = []
+  const ctx = {
+    slots: { inject: (_slot, callback) => callback(), register: () => () => {} },
+    layout: { selectPanel: () => {} },
+    sessions: { open: () => {} },
+    get: () => undefined,
+    effect: (callback, label) => { labels.push(label); callback() },
+  }
+  client.apply(ctx)
+  assert.ok(labels.includes('fleetcord: file-link fallback'))
+})

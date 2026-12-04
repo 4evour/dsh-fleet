@@ -126,6 +126,10 @@ interface UiWorkspaceService {
 
 interface SidebarRightService {
   openResource?(address: string, options?: Record<string, unknown>): unknown
+  /** The on-screen session and its adopted surface; undefined when none is mounted. */
+  screen?(): { sessionId?: string; surface?: unknown } | undefined
+  /** Convenience face on some host versions; same meaning as `screen()?.surface`. */
+  mountedSurface?(): unknown
 }
 
 interface ClientContext {
@@ -154,7 +158,7 @@ const ctxRef: { current: ClientContext | undefined } = { current: undefined }
  * a plain page refresh then the host serves client bundles from disk (refresh is
  * enough); if it does not, only a DSH restart reloads them.
  */
-const CLIENT_BUILD_TAG = 'b1226'
+const CLIENT_BUILD_TAG = 'b1227'
 
 const FLEET_CSS = `
 .fleet-root {
@@ -347,6 +351,20 @@ details.fleet-task-group[open] > summary.fleet-group-head::before { content: "\\
 .fleet-preview-image { display: block; max-width: 100%; max-height: 100%; margin: 0 auto; }
 .fleet-preview-msg { font-size: 12px; color: var(--f-muted-fg); line-height: 1.7; }
 .fleet-preview-link { color: var(--f-primary); text-decoration: underline; word-break: break-all; }
+.fleet-preview-md { font-size: 13px; line-height: 1.65; color: var(--f-fg); overflow-wrap: anywhere; }
+.fleet-preview-md h1, .fleet-preview-md h2, .fleet-preview-md h3, .fleet-preview-md h4, .fleet-preview-md h5, .fleet-preview-md h6 { margin: 14px 0 8px; line-height: 1.3; font-weight: 650; }
+.fleet-preview-md h1 { font-size: 19px; }
+.fleet-preview-md h2 { font-size: 17px; }
+.fleet-preview-md h3 { font-size: 15px; }
+.fleet-preview-md p { margin: 8px 0; }
+.fleet-preview-md ul, .fleet-preview-md ol { margin: 8px 0; padding-left: 22px; }
+.fleet-preview-md li { margin: 2px 0; }
+.fleet-preview-md code { font-family: "Geist Mono", Consolas, monospace; font-size: 11.5px; background: var(--f-muted); padding: 1px 4px; border-radius: 4px; }
+.fleet-preview-md pre { margin: 10px 0; padding: 10px 12px; background: var(--f-muted); border-radius: 8px; overflow: auto; }
+.fleet-preview-md pre code { background: transparent; padding: 0; }
+.fleet-preview-md blockquote { margin: 10px 0; padding: 2px 0 2px 10px; border-left: 3px solid var(--f-border); color: var(--f-muted-fg); }
+.fleet-preview-md a { color: var(--f-primary); text-decoration: underline; }
+.fleet-preview-md hr { border: 0; border-top: 1px solid var(--f-border); margin: 12px 0; }
 `
 
 function ensureStyle(): void {
@@ -756,8 +774,144 @@ function fileMediaUrl(path: string): string {
   }
 }
 
+/** Markdown gets rendered; other text files keep the raw <pre> view. */
+const MARKDOWN_EXT = /\.(?:md|markdown)$/i
+
+/** Escape the five HTML-significant characters before any presentational pass. */
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/** Only http(s), mailto and file-like paths become anchors in the preview. */
+function safeHref(value: string): string {
+  const url = value.trim()
+  if (/^(?:https?:|mailto:)/i.test(url)) return url
+  if (isAbsolutePath(url) || /^\.{1,2}[\\/]/.test(url)) return url
+  return ''
+}
+
+/** Inline markdown: links, inline code, bold, italic. Raw HTML stays escaped. */
+function inlineMarkdown(text: string): string {
+  let out = escapeHtml(text)
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match: string, label: string, href: string) => {
+    const safe = safeHref(href)
+    return safe === '' ? match : '<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' + label + '</a>'
+  })
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>')
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>')
+  return out
+}
+
+/**
+ * Minimal dependency-free markdown renderer for the in-panel preview.
+ * Supports headings, fenced code, lists, quotes, rules, links and emphasis.
+ * Raw HTML is escaped first, so a local file cannot inject markup into the panel.
+ */
+function renderMarkdown(source: string): string {
+  const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const out: string[] = []
+  let paragraph: string[] = []
+  let list: { tag: 'ul' | 'ol'; items: string[] } | null = null
+  let quote: string[] = []
+  let fence: { lang: string; body: string[] } | null = null
+
+  const flushParagraph = (): void => {
+    if (paragraph.length === 0) return
+    out.push('<p>' + paragraph.map((line) => inlineMarkdown(line)).join('<br>') + '</p>')
+    paragraph = []
+  }
+  const flushList = (): void => {
+    if (list === null) return
+    const items = list.items.map((item) => '<li>' + inlineMarkdown(item) + '</li>').join('')
+    out.push('<' + list.tag + '>' + items + '</' + list.tag + '>')
+    list = null
+  }
+  const flushQuote = (): void => {
+    if (quote.length === 0) return
+    out.push('<blockquote>' + quote.map((line) => inlineMarkdown(line)).join('<br>') + '</blockquote>')
+    quote = []
+  }
+  const flushAll = (): void => { flushParagraph(); flushList(); flushQuote() }
+
+  for (const line of lines) {
+    if (fence !== null) {
+      if (/^\s*```/.test(line)) {
+        const cls = fence.lang === '' ? '' : ' class="language-' + escapeHtml(fence.lang) + '"'
+        out.push('<pre><code' + cls + '>' + escapeHtml(fence.body.join('\n')) + '</code></pre>')
+        fence = null
+      } else {
+        fence.body.push(line)
+      }
+      continue
+    }
+    const fenceStart = /^\s*```(\S*)\s*$/.exec(line)
+    if (fenceStart !== null) {
+      flushAll()
+      fence = { lang: fenceStart[1] ?? '', body: [] }
+      continue
+    }
+    if (/^\s*$/.test(line)) {
+      flushAll()
+      continue
+    }
+    const heading = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line)
+    if (heading !== null) {
+      flushAll()
+      const level = heading[1].length
+      out.push('<h' + level + '>' + inlineMarkdown(heading[2]) + '</h' + level + '>')
+      continue
+    }
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushAll()
+      out.push('<hr>')
+      continue
+    }
+    const quoted = /^\s*>\s?(.*)$/.exec(line)
+    if (quoted !== null) {
+      flushParagraph()
+      flushList()
+      quote.push(quoted[1])
+      continue
+    }
+    const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(line)
+    if (ordered !== null) {
+      flushParagraph()
+      flushQuote()
+      if (list === null || list.tag !== 'ol') {
+        flushList()
+        list = { tag: 'ol', items: [] }
+      }
+      list.items.push(ordered[1])
+      continue
+    }
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line)
+    if (bullet !== null) {
+      flushParagraph()
+      flushQuote()
+      if (list === null || list.tag !== 'ul') {
+        flushList()
+        list = { tag: 'ul', items: [] }
+      }
+      list.items.push(bullet[1])
+      continue
+    }
+    flushList()
+    flushQuote()
+    paragraph.push(line)
+  }
+  if (fence !== null) out.push('<pre><code>' + escapeHtml(fence.body.join('\n')) + '</code></pre>')
+  flushAll()
+  return out.join('\n')
+}
+
 type FleetPreview = {
-  kind: 'loading' | 'text' | 'image' | 'message'
+  kind: 'loading' | 'text' | 'markdown' | 'image' | 'message'
   path: string
   url: string
   text?: string
@@ -800,7 +954,7 @@ function openFleetPreview(path: string, show: (preview: FleetPreview) => void): 
       if (!response.ok) throw new Error('HTTP ' + String(response.status))
       const body = await response.text()
       const text = body.length > PREVIEW_MAX_CHARS ? body.slice(0, PREVIEW_MAX_CHARS) + '\n…（已截断）' : body
-      render({ kind: 'text', path, url, text })
+      render({ kind: MARKDOWN_EXT.test(path) ? 'markdown' : 'text', path, url, text })
     })
     .catch((error: unknown) => {
       render({
@@ -812,69 +966,174 @@ function openFleetPreview(path: string, show: (preview: FleetPreview) => void): 
     })
 }
 
-/** Absolute path for a click inside a code chip / path-looking button, or ''. */
-function elementFilePath(element: Element): string {
-  const raw = (element.textContent ?? '').trim()
-  if (raw === '' || raw.length > 260 || /\s{2,}|\n/.test(raw)) return ''
-  const base = raw.split('/').pop() ?? raw
-  const looksLikePath = isAbsolutePath(raw) || (/[\\/]/.test(raw) && LOCAL_FILE_EXT.test(base))
-  if (!looksLikePath) return ''
-  const container = element.closest('[data-conversation-session]')
-  const sessionId = container?.getAttribute('data-conversation-session') || activeSessionId || ''
+/** Whether a raw value looks like a file path the panel can preview. */
+function looksLikeFilePath(value: string): boolean {
+  if (value === '' || value.length > 300 || /[\r\n]/.test(value)) return false
+  const base = value.split('/').pop() ?? value
+  return isAbsolutePath(value) || (/[\\/]/.test(value) && LOCAL_FILE_EXT.test(base))
+}
+
+/** `@docs/a.md`, `@"docs/a b.md"`, `docs/a.md:12` -> `docs/a.md`. */
+function decodeReferenceLabel(raw: string): string {
+  let value = String(raw ?? '').trim()
+  if (value === '' || value.length > 300 || /[\r\n]/.test(value)) return ''
+  if (value.startsWith('@')) {
+    value = value.slice(1).trim()
+    if (value.startsWith('"') && value.endsWith('"') && value.length > 2) value = value.slice(1, -1)
+    else value = value.replace(/[.,;:!?，。；：！？、）)]+$/u, '')
+  }
+  if (value === '' || !/^\.\.?[\\/]/.test(value)) {
+    // Host-style line suffixes: `path:12`, `path:12:5`, `path#L12`, `path#L12-L20`.
+    value = value.replace(/#L\d+(?:-L\d+)?$/i, '').replace(/:(\d+)(?::\d+|-(\d+))?$/, '')
+  }
+  return value
+}
+
+function clickSessionId(target: Element): string {
+  const container = target.closest('[data-conversation-session]')
+  return container?.getAttribute('data-conversation-session') || activeSessionId || ''
+}
+
+/** Resolve a raw click path against the session cwd; absolute paths need no session. */
+function clickPath(raw: string, sessionId: string): string {
+  if (raw === '') return ''
+  if (isAbsolutePath(raw)) return absoluteLinkPath(raw, undefined)
+  if (!looksLikeFilePath(raw)) return ''
   if (sessionId === '') return ''
   return absoluteLinkPath(raw, sessionCwd(sessionId))
 }
 
-function anchorFilePath(anchor: Element): string {
+const PATH_ATTRIBUTES = ['data-file-path', 'data-path', 'data-resource-path']
+
+/** Raw path carried by a file chip / path-looking element, or ''. */
+function rawPathFromElement(element: Element): string {
+  for (const name of PATH_ATTRIBUTES) {
+    const value = (element.getAttribute(name) ?? '').trim()
+    if (looksLikeFilePath(value)) return value
+  }
+  // File-reference chips render only a short label; the raw reference lives in
+  // `title` (e.g. `@state/report.md`), so read it before the visible text.
+  const title = decodeReferenceLabel(element.getAttribute('title') ?? '')
+  if (looksLikeFilePath(title)) return title
+  const text = decodeReferenceLabel(element.textContent ?? '')
+  if (looksLikeFilePath(text)) return text
+  return ''
+}
+
+/** Absolute path for a click inside a code chip / path-looking button, or ''. */
+function elementFilePath(element: Element, sessionId: string): string {
+  return clickPath(rawPathFromElement(element), sessionId)
+}
+
+function anchorFilePath(anchor: Element, sessionId: string): string {
   const href = (anchor.getAttribute('href') ?? '').trim()
   if (href === '' || href.startsWith('#') || /^(?:https?|mailto|tel|data|blob|javascript|dsh-app):/i.test(href)) return ''
   let raw = href.startsWith('file:') ? decodeFileUrl(href) : href
-  if (raw === '') return ''
-  // Host-style line suffixes: `path:12`, `path:12:5`, `path#L12`, `path#L12-L20`.
-  if (!/^\.\.?[\\/]/.test(raw)) {
-    raw = raw.replace(/#L\d+(?:-L\d+)?$/i, '').replace(/:(\d+)(?::\d+|-(\d+))?$/, '')
+  if (/%[0-9a-f]{2}/i.test(raw)) {
+    try { raw = decodeURIComponent(raw) } catch { /* keep the encoded spelling */ }
   }
   if (raw === '') return ''
-  const base = raw.split('/').pop() ?? raw
-  const relative = /^\.\.?[\\/]/.test(raw)
-  if (!isAbsolutePath(raw) && !relative && !LOCAL_FILE_EXT.test(base)) return ''
-  const container = anchor.closest('[data-conversation-session]')
-  const sessionId = container?.getAttribute('data-conversation-session') || activeSessionId || ''
-  if (sessionId === '') return ''
-  return absoluteLinkPath(raw, sessionCwd(sessionId))
+  return clickPath(decodeReferenceLabel(raw), sessionId)
+}
+
+/** Resolve the file path a click in the Fleet panel points at, or ''. */
+function clickFilePath(target: Element): string {
+  if (target.closest('[data-fleet-panel="root"]') === null) return ''
+  const sessionId = clickSessionId(target)
+  const anchor = target.closest('a[href]')
+  if (anchor !== null) {
+    const path = anchorFilePath(anchor, sessionId)
+    if (path !== '') return path
+  }
+  const code = target.closest('code')
+  if (code !== null && code.parentElement?.closest('pre') === null) {
+    if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+      const selection = window.getSelection()
+      if (selection !== null && selection.isCollapsed === false) return ''
+    }
+    const path = elementFilePath(code, sessionId)
+    if (path !== '') return path
+  }
+  const holder = target.closest('[data-file-path], [data-path], [data-resource-path]')
+  if (holder !== null) {
+    const path = elementFilePath(holder, sessionId)
+    if (path !== '') return path
+  }
+  const interactive = target.closest('button, [role="button"], [role="link"]')
+  if (interactive !== null) return elementFilePath(interactive, sessionId)
+  return ''
+}
+
+/** Host service face; Fleet does not inject it, so read it lazily and optionally. */
+function sidebarRightService(ctx: ClientContext | undefined): SidebarRightService | undefined {
+  if (ctx === undefined) return undefined
+  const direct = (ctx as ClientContext & { sidebarRight?: SidebarRightService }).sidebarRight
+  if (direct !== undefined) return direct
+  try {
+    const looked = ctx.get?.('sidebarRight')
+    return looked !== null && typeof looked === 'object' ? looked as SidebarRightService : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether the host right sidebar currently owns a mounted surface for this
+ * session. Fleet is a main panel, so the host clears its on-screen session and
+ * this is normally false; on any layout where a surface does exist the click is
+ * left entirely to the host (native preview, no behavior change).
+ */
+function hasSidebarSurface(sidebarRight: SidebarRightService | undefined, sessionId: string): boolean {
+  if (sidebarRight === undefined) return false
+  try {
+    if (typeof sidebarRight.screen === 'function') {
+      const screen = sidebarRight.screen()
+      if (screen === null || screen === undefined || screen.surface === undefined) return false
+      const mounted = typeof screen.sessionId === 'string' ? sessionIdKey(screen.sessionId) : ''
+      if (sessionId === '' || mounted === '') return false
+      return mounted === sessionIdKey(sessionId)
+    }
+    if (typeof sidebarRight.mountedSurface === 'function') return sidebarRight.mountedSurface() !== undefined
+  } catch {
+    return false
+  }
+  return false
+}
+
+/**
+ * Resolve one click: true when the fallback owns it (and the caller must stop
+ * the host handler), false when the host surface will serve it or it is not a
+ * file click at all.
+ */
+function fileLinkClick(
+  target: Element,
+  options: { sidebarRight?: SidebarRightService; openPreview?: (path: string) => void } = {},
+): boolean {
+  const path = clickFilePath(target)
+  if (path === '') return false
+  if (hasSidebarSurface(options.sidebarRight, clickSessionId(target))) return false
+  if (options.openPreview !== undefined) options.openPreview(path)
+  return true
 }
 
 /** Capture clicks on links / inline-code paths / file chips inside the Fleet panel. */
-function installFileLinkFallback(): () => void {
+function installFileLinkFallback(readSidebarRight: () => SidebarRightService | undefined): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {}
+  }
   const handler = (event: Event): void => {
     const target = event.target as Element | null
     if (target === null || typeof target.closest !== 'function') return
-    if (target.closest('[data-fleet-panel="root"]') === null) return
-    if (previewOpener === undefined) return
-    let path = ''
-    const anchor = target.closest('a[href]')
-    if (anchor !== null) {
-      path = anchorFilePath(anchor)
-    } else {
-      const code = target.closest('code')
-      if (code !== null && code.parentElement?.closest('pre') === null) {
-        if (typeof window.getSelection === 'function') {
-          const selection = window.getSelection()
-          if (selection !== null && selection.isCollapsed === false) return
-        }
-        path = elementFilePath(code)
-      } else {
-        const button = target.closest('button')
-        if (button !== null) path = elementFilePath(button)
-      }
-    }
-    if (path === '') return
+    const openPreview = previewOpener
+    if (openPreview === undefined) return
+    // Window capture runs before the host's document/React listeners, so the
+    // host never reaches `sidebarRight` (and never shows its raw error) first.
+    if (!fileLinkClick(target, { sidebarRight: readSidebarRight(), openPreview })) return
     event.preventDefault()
     event.stopPropagation()
-    previewOpener(path)
   }
-  document.addEventListener('click', handler, true)
-  return () => document.removeEventListener('click', handler, true)
+  window.addEventListener('click', handler, true)
+  return () => window.removeEventListener('click', handler, true)
 }
 
 /** Validate tasks read from /fleet/api/state (never trust the wire). */
@@ -1560,15 +1819,22 @@ function PreviewDrawer(props: { preview: FleetPreview; onClose: () => void }): u
       /* clipboard unavailable: the path is already selectable */
     }
   }
+  const message = preview.kind === 'loading' ? '正在读取文件…' : (preview.message ?? '')
   const body = preview.kind === 'image'
     ? h('img', { className: 'fleet-preview-image', src: preview.url, alt: name })
     : preview.kind === 'text'
       ? h('pre', { className: 'fleet-preview-text' }, preview.text)
-      : h('div', { className: 'fleet-preview-msg' }, [
-        h('div', { key: 'm' }, preview.kind === 'loading' ? '正在读取文件…' : (preview.message ?? '')),
-        preview.url !== '' ? h('div', { key: 'l', style: { marginTop: 8 } },
-          h('a', { className: 'fleet-preview-link', href: preview.url, target: '_blank', rel: 'noopener noreferrer' }, '在文件路由中打开 / 另存')) : null,
-      ])
+      : preview.kind === 'markdown'
+        ? h('div', { className: 'fleet-preview-md', dangerouslySetInnerHTML: { __html: renderMarkdown(preview.text ?? '') } })
+        : h('div', { className: 'fleet-preview-msg' }, [
+          h('div', { key: 'm' }, message),
+          preview.kind === 'loading' ? null : h('div', { key: 'h', style: { marginTop: 8 } },
+            preview.url === ''
+              ? '可点上方「复制路径」，在编辑器或资源管理器中打开。'
+              : '如果内嵌预览不可用，可点下面的文件路由链接，或用上方「复制路径」在本机打开。'),
+          preview.url !== '' ? h('div', { key: 'l', style: { marginTop: 8 } },
+            h('a', { className: 'fleet-preview-link', href: preview.url, target: '_blank', rel: 'noopener noreferrer' }, '在文件路由中打开 / 另存')) : null,
+        ])
   return h('div', {
     className: 'fleet-preview-mask',
     role: 'dialog',
@@ -2250,7 +2516,9 @@ function apply(ctx: ClientContext): void {
   // File links inside the Fleet panel open in Fleet's own preview drawer: the
   // host right-sidebar preview has no session surface while a main panel is
   // active (see the fallback notes above), so calling it would only throw.
-  ctx.effect(() => installFileLinkFallback(), 'fleetcord: file-link fallback')
+  // On a layout that does mount a surface for the clicked session the click is
+  // left to the host untouched (native preview, no behavior change).
+  ctx.effect(() => installFileLinkFallback(() => sidebarRightService(ctxRef.current)), 'fleetcord: file-link fallback')
   try {
     ctx.slots.inject('main', () => ctx.slots.register({
       name: 'main',
@@ -2307,4 +2575,13 @@ exports.__internals = {
   sessionIdKey,
   openFleetPreview,
   closeFleetPreview,
+  hasSidebarSurface,
+  sidebarRightService,
+  fileLinkClick,
+  clickFilePath,
+  clickSessionId,
+  decodeReferenceLabel,
+  looksLikeFilePath,
+  renderMarkdown,
+  inlineMarkdown,
 }
