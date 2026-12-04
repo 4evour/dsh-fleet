@@ -128,8 +128,6 @@ interface SidebarRightService {
   openResource?(address: string, options?: Record<string, unknown>): unknown
   /** The on-screen session and its adopted surface; undefined when none is mounted. */
   screen?(): { sessionId?: string; surface?: unknown } | undefined
-  /** Convenience face on some host versions; same meaning as `screen()?.surface`. */
-  mountedSurface?(): unknown
 }
 
 interface ClientContext {
@@ -994,9 +992,12 @@ function openFleetPreview(path: string, show: (preview: FleetPreview) => void): 
 function looksLikeFilePath(value: string): boolean {
   if (value === '' || value.length > 300 || /[\r\n]/.test(value)) return false
   if (isAbsolutePath(value)) return true
+  // Dot-relative links name a file by definition (`../LICENSE`, `./Makefile`),
+  // even when the last segment has no extension.
+  if (/^\.{1,2}[\\/].+/.test(value)) return true
   const base = value.split('/').pop() ?? value
-  // A bare sibling link (`change-flow.md`, `./x.md`) is still a file link; the
-  // host Markdown renderer uses that spelling for same-directory documents.
+  // A bare sibling link (`change-flow.md`) is still a file link; the host
+  // Markdown renderer uses that spelling for same-directory documents.
   return LOCAL_FILE_EXT.test(base)
 }
 
@@ -1160,10 +1161,11 @@ function hasSidebarSurface(sidebarRight: SidebarRightService | undefined, sessio
       if (sessionId === '' || mounted === '') return false
       return mounted === sessionIdKey(sessionId)
     }
-    if (typeof sidebarRight.mountedSurface === 'function') return sidebarRight.mountedSurface() !== undefined
   } catch {
     return false
   }
+  // A host face that cannot name its on-screen session cannot prove the surface
+  // belongs to the clicked one; the safe answer is "no usable surface".
   return false
 }
 

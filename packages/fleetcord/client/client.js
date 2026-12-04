@@ -836,9 +836,13 @@ function looksLikeFilePath(value) {
         return false;
     if (isAbsolutePath(value))
         return true;
+    // Dot-relative links name a file by definition (`../LICENSE`, `./Makefile`),
+    // even when the last segment has no extension.
+    if (/^\.{1,2}[\\/].+/.test(value))
+        return true;
     const base = value.split('/').pop() ?? value;
-    // A bare sibling link (`change-flow.md`, `./x.md`) is still a file link; the
-    // host Markdown renderer uses that spelling for same-directory documents.
+    // A bare sibling link (`change-flow.md`) is still a file link; the host
+    // Markdown renderer uses that spelling for same-directory documents.
     return LOCAL_FILE_EXT.test(base);
 }
 /** `/repo/docs` + `../spec/x.md` -> `/repo/spec/x.md`; separators normalized to `/`. */
@@ -1022,12 +1026,12 @@ function hasSidebarSurface(sidebarRight, sessionId) {
                 return false;
             return mounted === sessionIdKey(sessionId);
         }
-        if (typeof sidebarRight.mountedSurface === 'function')
-            return sidebarRight.mountedSurface() !== undefined;
     }
     catch {
         return false;
     }
+    // A host face that cannot name its on-screen session cannot prove the surface
+    // belongs to the clicked one; the safe answer is "no usable surface".
     return false;
 }
 /**

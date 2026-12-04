@@ -125,8 +125,8 @@ test('hasSidebarSurface only reports a mounted surface for the clicked session',
   // Session ids match across the `session-<uuid>` and bare <uuid> spellings.
   assert.equal(hasSidebarSurface({ screen: () => ({ sessionId: 'session-abc', surface: {} }) }, 'abc'), true)
   assert.equal(hasSidebarSurface({ screen: () => { throw new Error('boom') } }, 'session-a'), false)
-  assert.equal(hasSidebarSurface({ mountedSurface: () => ({}) }, 'session-a'), true)
-  assert.equal(hasSidebarSurface({ mountedSurface: () => undefined }, 'session-a'), false)
+  // A host face that cannot name its on-screen session is not trusted.
+  assert.equal(hasSidebarSurface({ mountedSurface: () => ({}) }, 'session-a'), false)
 })
 
 test('a click with no host surface opens the Fleet preview fallback', () => {
@@ -193,6 +193,15 @@ test('a composite role=button task card is not mistaken for a file link', () => 
   assert.deepEqual(opened, [])
 })
 
+test('dot-relative links to extensionless files stay in the Fleet preview', () => {
+  const opened = []
+  fileLinkClick(fakeTarget({ path: '../LICENSE' }), { openPreview: (path) => opened.push(path) })
+  assert.equal(opened.length, 1)
+  assert.ok(opened[0].endsWith('LICENSE'))
+  const html = renderMarkdown('[LICENSE](../LICENSE)', '/repo/docs/readme.md')
+  assert.ok(html.includes('href="/repo/LICENSE"'))
+})
+
 test('heading-fragment document links resolve to the document itself', () => {
   assert.equal(decodeReferenceLabel('docs/development.md#3-workflow'), 'docs/development.md')
   const opened = []
@@ -232,6 +241,8 @@ test('looksLikeFilePath accepts bare filenames but not prose', () => {
   assert.equal(looksLikeFilePath('D:/repo/docs/report.md'), true)
   assert.equal(looksLikeFilePath('report.md'), true)
   assert.equal(looksLikeFilePath('change-flow.md'), true)
+  assert.equal(looksLikeFilePath('../LICENSE'), true)
+  assert.equal(looksLikeFilePath('./Makefile'), true)
   assert.equal(looksLikeFilePath('复制完整路径'), false)
   assert.equal(looksLikeFilePath('not a path'), false)
   assert.equal(looksLikeFilePath(''), false)
