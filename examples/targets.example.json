@@ -1,0 +1,26 @@
+{
+  "stale_minutes": 20,
+  "workspaces": [
+    {
+      "name": "workspace-a",
+      "path": "<absolute-path-to-workspace-a>",
+      "session": "<session-alias-or-id>",
+      "worker": "<worker-alias>",
+      "mrs": [
+        { "project": "acme/web", "iid": "12" }
+      ],
+      "review_gate": true,
+      "notify": "lead",
+      "heartbeat_minutes": 10
+    },
+    {
+      "name": "workspace-b",
+      "path": "<absolute-path-to-workspace-b>",
+      "session": "<session-alias-or-id>",
+      "worker": "<worker-alias>",
+      "mrs": [],
+      "notify": "lead",
+      "heartbeat_minutes": 0
+    }
+  ]
+}

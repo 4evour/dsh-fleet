@@ -30,6 +30,7 @@
 | `tools/fleet_events.py` | L1 | 只把「值变化」变成事件，游标持久化 |
 | `tools/fleet_lifecycle.py` | L1 | gc、归档、静默判定 |
 | `tools/fleet_adapters/gitlab.py` | L2 Tracker | 只读 MR / pipeline / head 事实 |
+| `tools/fleet_targets.py` | L3 | 校验 / 生成本机 `state/fleet_watch/targets.json`（运行时配置，不进仓库） |
 | `packages/fleetcord` | L2 Runner + UI | DSH 宿主侧文件桥与客户端面板 |
 
 ## 2. 任务卡
