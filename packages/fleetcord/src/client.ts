@@ -1111,10 +1111,11 @@ function clickFilePath(target: Element): string {
   if (target.closest('[data-fleet-panel="root"]') === null) return ''
   const sessionId = clickSessionId(target)
   const anchor = target.closest('a[href]')
-  if (anchor !== null) {
-    const path = anchorFilePath(anchor, sessionId)
-    if (path !== '') return path
-  }
+  // A click inside an anchor belongs to that anchor, including when its href is
+  // not a local file target (http(s), mailto, fragment, ...). Never fall through
+  // to the code branch here: an inline-code label such as `docs/a.md` would be
+  // reinterpreted as a local path and steal the navigation from the browser.
+  if (anchor !== null) return anchorFilePath(anchor, sessionId)
   const code = target.closest('code')
   if (code !== null && code.parentElement?.closest('pre') === null) {
     if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {

@@ -51,8 +51,19 @@ function loadClient() {
 const { exports: client, listeners } = loadClient()
 const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname, installFileLinkFallback } = client.__internals
 
+/** One inline `<code>` element with the given visible label. */
+function inlineCode(label) {
+  return {
+    tagName: 'CODE',
+    textContent: label,
+    parentElement: { closest: () => null },
+    getAttribute: () => null,
+    closest: () => null,
+  }
+}
+
 /** One click target with a link/chip element and an optional session seat. */
-function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor' }) {
+function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor', code = null }) {
   const sessionSeat = {
     getAttribute: (name) => (name === 'data-conversation-session' ? sessionId : null),
     closest: () => null,
@@ -88,7 +99,7 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
       if (selector === '[data-fleet-panel="root"]') return inPanel ? panelRoot : null
       if (selector === '[data-conversation-session]') return sessionSeat
       if (selector === 'a[href]') return kind === 'anchor' ? anchor : null
-      if (selector === 'code') return null
+      if (selector === 'code') return code
       if (selector === 'button, [role="button"], [role="link"]') {
         if (kind === 'chip') return chip
         if (kind === 'rolecard') return card
@@ -232,6 +243,38 @@ test('non-file clicks are ignored', () => {
   })
   assert.equal(took, false)
   assert.deepEqual(opened, [])
+})
+
+test('an inline-code label inside a non-file anchor is left to the browser', () => {
+  // `[`docs/a.md`](https://example.com/guide)` renders <a><code>…; the visible
+  // code label must not turn an external/mail/fragment anchor into a file click.
+  for (const href of ['https://example.com/guide', 'mailto:team@example.com', '#section']) {
+    const opened = []
+    const took = fileLinkClick(
+      fakeTarget({ path: href, code: inlineCode('docs/a.md') }),
+      { openPreview: (path) => opened.push(path) },
+    )
+    assert.equal(took, false, href)
+    assert.deepEqual(opened, [], href)
+  }
+  // A local file anchor with the same inline-code label still opens the file.
+  const opened = []
+  const took = fileLinkClick(
+    fakeTarget({ path: 'docs/a.md', code: inlineCode('docs/a.md') }),
+    { openPreview: (path) => opened.push(path) },
+  )
+  assert.equal(took, true)
+  assert.deepEqual(opened, ['docs/a.md'])
+  // A bare inline-code path (no anchor) keeps its standalone-file behavior.
+  const bare = []
+  assert.equal(
+    fileLinkClick(
+      fakeTarget({ path: 'docs/report.md', kind: 'other', code: inlineCode('docs/report.md') }),
+      { openPreview: (path) => bare.push(path) },
+    ),
+    true,
+  )
+  assert.deepEqual(bare, ['docs/report.md'])
 })
 
 test('decodeReferenceLabel accepts references and strips host location suffixes', () => {
