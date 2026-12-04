@@ -2,6 +2,12 @@ name: CI
 
 # main is protected: every change lands through a pull request, and these four
 # jobs are the required status checks (pytest / bundle / sanitize / diff-check).
+#
+# This repository uses the SHA-256 object format. actions/checkout@v4 runs
+# `git init` (SHA-1 only) and then `git fetch`, which fails with
+# "mismatched algorithms: client sha1; server sha256". A plain `git clone`
+# negotiates the object format with the server, so every job checks out with
+# git directly instead of a checkout action.
 on:
   pull_request:
     branches: [main]
@@ -20,7 +26,19 @@ jobs:
     name: pytest
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: "Checkout with git clone; actions/checkout cannot init a SHA-256 repo"
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git clone --no-checkout --quiet "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" .
+          if [ -n "${PR_NUMBER}" ]; then
+            git fetch --no-tags --quiet origin "+refs/pull/${PR_NUMBER}/merge:refs/remotes/pull/${PR_NUMBER}/merge"
+          fi
+          git -c advice.detachedHead=false checkout --force "${SHA}"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -33,7 +51,18 @@ jobs:
     name: bundle
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: "Checkout with git clone; actions/checkout cannot init a SHA-256 repo"
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git clone --no-checkout --quiet "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" .
+          if [ -n "${PR_NUMBER}" ]; then
+            git fetch --no-tags --quiet origin "+refs/pull/${PR_NUMBER}/merge:refs/remotes/pull/${PR_NUMBER}/merge"
+          fi
+          git -c advice.detachedHead=false checkout --force "${SHA}"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -49,9 +78,18 @@ jobs:
     name: sanitize
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: "Checkout with git clone; actions/checkout cannot init a SHA-256 repo"
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git clone --no-checkout --quiet "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" .
+          if [ -n "${PR_NUMBER}" ]; then
+            git fetch --no-tags --quiet origin "+refs/pull/${PR_NUMBER}/merge:refs/remotes/pull/${PR_NUMBER}/merge"
+          fi
+          git -c advice.detachedHead=false checkout --force "${SHA}"
       - name: Scan added lines for secrets, internal hosts and internal paths
         env:
           # PR: diff against the base commit (three-dot = merge-base, exactly
@@ -172,9 +210,18 @@ jobs:
     name: diff-check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: "Checkout with git clone; actions/checkout cannot init a SHA-256 repo"
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git clone --no-checkout --quiet "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" .
+          if [ -n "${PR_NUMBER}" ]; then
+            git fetch --no-tags --quiet origin "+refs/pull/${PR_NUMBER}/merge:refs/remotes/pull/${PR_NUMBER}/merge"
+          fi
+          git -c advice.detachedHead=false checkout --force "${SHA}"
       - name: Reject whitespace errors in the change set
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
