@@ -791,6 +791,10 @@ function escapeHtml(value: string): string {
 function safeHref(value: string): string {
   const url = value.trim()
   if (/^(?:https?:|mailto:)/i.test(url)) return url
+  // A Windows drive path (`D:/x.md`) is absolute, not a scheme; every other
+  // explicit scheme (javascript:, data:, vbscript:, file:, ...) is refused,
+  // even when the value happens to end with a known file extension.
+  if (!isAbsolutePath(url) && /^[a-z][a-z0-9+.-]*:/i.test(url)) return ''
   if (isAbsolutePath(url) || looksLikeFilePath(url)) return url
   return ''
 }
@@ -1157,14 +1161,17 @@ function fileLinkClick(
 }
 
 /** Capture clicks on links / inline-code paths / file chips inside the Fleet panel. */
-function installFileLinkFallback(readSidebarRight: () => SidebarRightService | undefined): () => void {
+function installFileLinkFallback(
+  readSidebarRight: () => SidebarRightService | undefined,
+  readPreviewOpener: () => ((path: string) => void) | undefined = () => previewOpener,
+): () => void {
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
     return () => {}
   }
   const handler = (event: Event): void => {
     const target = event.target as Element | null
     if (target === null || typeof target.closest !== 'function') return
-    const openPreview = previewOpener
+    const openPreview = readPreviewOpener()
     if (openPreview === undefined) return
     // Window capture runs before the host's document/React listeners, so the
     // host never reaches `sidebarRight` (and never shows its raw error) first.
@@ -2618,6 +2625,7 @@ exports.__internals = {
   hasSidebarSurface,
   sidebarRightService,
   fileLinkClick,
+  installFileLinkFallback,
   clickFilePath,
   clickSessionId,
   decodeReferenceLabel,

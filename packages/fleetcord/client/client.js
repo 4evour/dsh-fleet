@@ -638,6 +638,11 @@ function safeHref(value) {
     const url = value.trim();
     if (/^(?:https?:|mailto:)/i.test(url))
         return url;
+    // A Windows drive path (`D:/x.md`) is absolute, not a scheme; every other
+    // explicit scheme (javascript:, data:, vbscript:, file:, ...) is refused,
+    // even when the value happens to end with a known file extension.
+    if (!isAbsolutePath(url) && /^[a-z][a-z0-9+.-]*:/i.test(url))
+        return '';
     if (isAbsolutePath(url) || looksLikeFilePath(url))
         return url;
     return '';
@@ -1015,7 +1020,7 @@ function fileLinkClick(target, options = {}) {
     return true;
 }
 /** Capture clicks on links / inline-code paths / file chips inside the Fleet panel. */
-function installFileLinkFallback(readSidebarRight) {
+function installFileLinkFallback(readSidebarRight, readPreviewOpener = () => previewOpener) {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
         return () => { };
     }
@@ -1023,7 +1028,7 @@ function installFileLinkFallback(readSidebarRight) {
         const target = event.target;
         if (target === null || typeof target.closest !== 'function')
             return;
-        const openPreview = previewOpener;
+        const openPreview = readPreviewOpener();
         if (openPreview === undefined)
             return;
         // Window capture runs before the host's document/React listeners, so the
@@ -2452,6 +2457,7 @@ exports.__internals = {
     hasSidebarSurface,
     sidebarRightService,
     fileLinkClick,
+    installFileLinkFallback,
     clickFilePath,
     clickSessionId,
     decodeReferenceLabel,

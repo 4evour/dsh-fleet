@@ -48,8 +48,8 @@ function loadClient() {
   return { exports, listeners }
 }
 
-const { exports: client } = loadClient()
-const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname } = client.__internals
+const { exports: client, listeners } = loadClient()
+const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname, installFileLinkFallback } = client.__internals
 
 /** One click target with a link/chip element and an optional session seat. */
 function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor' }) {
@@ -304,6 +304,66 @@ test('renderMarkdown escapes raw HTML and drops unsafe link targets', () => {
   assert.doesNotMatch(html, /<script>/)
   assert.match(html, /&lt;script&gt;/)
   assert.doesNotMatch(html, /href="javascript:/)
+})
+
+test('renderMarkdown refuses scheme-like targets that merely end in a file extension', () => {
+  for (const target of [
+    'javascript:alert%281%29.md',
+    'vbscript:msgbox%281%29.md',
+    'data:text/html;base64,PHNjcmlwdD4=.md',
+    'file:///repo/a.md',
+  ]) {
+    const html = renderMarkdown('[x](' + target + ')')
+    assert.doesNotMatch(html, /<a /, target)
+  }
+  const safe = renderMarkdown('[ok](D:/repo/docs/a.md)')
+  assert.match(safe, /href="D:\/repo\/docs\/a.md"/)
+})
+
+test('the window capture listener preempts the host only when no surface is mounted', () => {
+  const opened = []
+  const dispose = installFileLinkFallback(() => undefined, () => (path) => opened.push(path))
+  try {
+    const capture = listeners.find((row) => row.type === 'click' && row.capture === true)
+    assert.ok(capture, 'listener must be registered on window with capture=true')
+    const event = {
+      target: fakeTarget({ path: 'D:/repo/docs/a.md' }),
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true },
+      stopPropagation() { this.propagationStopped = true },
+    }
+    capture.handler(event)
+    assert.equal(event.defaultPrevented, true)
+    assert.equal(event.propagationStopped, true)
+    assert.deepEqual(opened, ['D:/repo/docs/a.md'])
+  } finally {
+    dispose()
+  }
+  assert.equal(listeners.some((row) => row.type === 'click'), false, 'dispose removes the listener')
+
+  // A surface mounted for the clicked session: leave the event to the host.
+  const openedWithSurface = []
+  const disposeWithSurface = installFileLinkFallback(
+    () => ({ screen: () => ({ sessionId: 'session-a', surface: {} }) }),
+    () => (path) => openedWithSurface.push(path),
+  )
+  try {
+    const capture = listeners.find((row) => row.type === 'click' && row.capture === true)
+    const event = {
+      target: fakeTarget({ path: 'D:/repo/docs/a.md', sessionId: 'session-a' }),
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true },
+      stopPropagation() { this.propagationStopped = true },
+    }
+    capture.handler(event)
+    assert.equal(event.defaultPrevented, false)
+    assert.equal(event.propagationStopped, false)
+    assert.deepEqual(openedWithSurface, [])
+  } finally {
+    disposeWithSurface()
+  }
 })
 
 test('renderMarkdown escapes fenced code and keeps it verbatim', () => {
