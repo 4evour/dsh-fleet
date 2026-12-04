@@ -49,7 +49,7 @@ function loadClient() {
 }
 
 const { exports: client, listeners } = loadClient()
-const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname, installFileLinkFallback } = client.__internals
+const { hasSidebarSurface, fileLinkClick, clickFilePath, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname, installFileLinkFallback } = client.__internals
 
 /** One inline `<code>` element with the given visible label. */
 function inlineCode(label) {
@@ -275,6 +275,22 @@ test('an inline-code label inside a non-file anchor is left to the browser', () 
     true,
   )
   assert.deepEqual(bare, ['docs/report.md'])
+})
+
+test('scheme-relative links stay external instead of becoming local paths', () => {
+  // `//example.com/guide.md` is a scheme-relative URL, not a POSIX absolute
+  // path: the preview keeps the anchor and the click must reach the browser.
+  const html = renderMarkdown('[x](//example.com/guide.md)', '/repo/docs/readme.md')
+  assert.ok(html.includes('href="//example.com/guide.md"'))
+  assert.ok(!html.includes('/repo/docs/example.com'))
+  const withFragment = renderMarkdown('[x](//example.com/guide.md#section)')
+  assert.ok(withFragment.includes('href="//example.com/guide.md#section"'))
+  const target = fakeTarget({ path: '//example.com/guide.md' })
+  assert.equal(clickFilePath(target), '')
+  const opened = []
+  const took = fileLinkClick(target, { openPreview: (path) => opened.push(path) })
+  assert.equal(took, false)
+  assert.deepEqual(opened, [])
 })
 
 test('decodeReferenceLabel accepts references and strips host location suffixes', () => {

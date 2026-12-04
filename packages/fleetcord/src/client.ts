@@ -730,6 +730,15 @@ function isAbsolutePath(value: string): boolean {
   return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
 }
 
+/**
+ * `//host/path` is a scheme-relative URL, not a local absolute path: the
+ * browser supplies the protocol. Treating it as a file makes the preview
+ * intercept the click and then reject the path in `fileMediaUrl`.
+ */
+function isSchemeRelative(value: string): boolean {
+  return value.startsWith('//')
+}
+
 function decodeFileUrl(href: string): string {
   try {
     const url = new URL(href)
@@ -790,6 +799,9 @@ function safeHref(value: string): string {
   let url = value.trim()
   // External targets keep their section fragment.
   if (/^(?:https?:|mailto:)/i.test(url)) return url
+  // Scheme-relative targets are external as well; keep the fragment and let the
+  // browser resolve the protocol instead of reading them as local paths.
+  if (isSchemeRelative(url)) return url
   // A heading fragment on a local file link still targets the same document.
   const hash = url.indexOf('#')
   if (hash > 0 && looksLikeFilePath(url.slice(0, hash))) url = url.slice(0, hash)
@@ -803,7 +815,7 @@ function safeHref(value: string): string {
 
 /** Relative link target resolved against the previewed file's directory. */
 function previewHref(href: string, baseDir: string): string {
-  if (baseDir === '' || /^[a-z][a-z0-9+.-]*:/i.test(href) || isAbsolutePath(href)) return href
+  if (baseDir === '' || /^[a-z][a-z0-9+.-]*:/i.test(href) || isSchemeRelative(href) || isAbsolutePath(href)) return href
   return joinFilePath(baseDir, href)
 }
 
@@ -1068,7 +1080,8 @@ function clickSessionId(target: Element): string {
 
 /** Resolve a raw click path against the session cwd; absolute paths need no session. */
 function clickPath(raw: string, sessionId: string): string {
-  if (raw === '') return ''
+  // A scheme-relative target belongs to the browser; never resolve it as a file.
+  if (raw === '' || isSchemeRelative(raw)) return ''
   if (isAbsolutePath(raw)) return absoluteLinkPath(raw, undefined)
   if (!looksLikeFilePath(raw)) return ''
   if (sessionId === '') return ''
@@ -1097,7 +1110,8 @@ function elementFilePath(element: Element, sessionId: string, options: { allowTe
 
 function anchorFilePath(anchor: Element, sessionId: string): string {
   const href = (anchor.getAttribute('href') ?? '').trim()
-  if (href === '' || href.startsWith('#') || /^(?:https?|mailto|tel|data|blob|javascript|dsh-app):/i.test(href)) return ''
+  if (href === '' || href.startsWith('#') || isSchemeRelative(href)
+    || /^(?:https?|mailto|tel|data|blob|javascript|dsh-app):/i.test(href)) return ''
   let raw = href.startsWith('file:') ? decodeFileUrl(href) : href
   if (/%[0-9a-f]{2}/i.test(raw)) {
     try { raw = decodeURIComponent(raw) } catch { /* keep the encoded spelling */ }
