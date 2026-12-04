@@ -320,6 +320,23 @@ test('renderMarkdown refuses scheme-like targets that merely end in a file exten
   assert.match(safe, /href="D:\/repo\/docs\/a.md"/)
 })
 
+test('renderMarkdown escapes the preview directory when building relative hrefs', () => {
+  const html = renderMarkdown('[x](foo.md)', '/repo/evil"><img src=x onerror=alert(1)>/readme.md')
+  assert.doesNotMatch(html, /<img /)
+  // The whole angle/quote payload stays inside the quoted href value.
+  assert.equal(
+    html,
+    '<p><a href="/repo/evil&quot;&gt;&lt;img src=x onerror=alert(1)&gt;/foo.md" target="_blank" rel="noopener noreferrer">x</a></p>',
+  )
+})
+
+test('renderMarkdown escapes an href exactly once', () => {
+  const html = renderMarkdown('[a](https://example.com/a?x=1&y=2)\n\n[<b>](foo.md)', '/repo/docs/readme.md')
+  assert.match(html, /href="https:\/\/example.com\/a\?x=1&amp;y=2"/)
+  assert.doesNotMatch(html, /&amp;amp;/)
+  assert.match(html, /&lt;b&gt;/)
+})
+
 test('the window capture listener preempts the host only when no surface is mounted', () => {
   const opened = []
   const dispose = installFileLinkFallback(() => undefined, () => (path) => opened.push(path))

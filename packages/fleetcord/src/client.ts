@@ -807,16 +807,22 @@ function previewHref(href: string, baseDir: string): string {
 
 /** Inline markdown: links, inline code, bold, italic. Raw HTML stays escaped. */
 function inlineMarkdown(text: string, baseDir = ''): string {
-  let out = escapeHtml(text)
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match: string, label: string, href: string) => {
+  // Links are extracted from the raw text first, so their target (which may
+  // include the previewed file's directory) is HTML-escaped exactly once when
+  // the anchor is built. Everything else is escaped before the inline passes.
+  const anchors: string[] = []
+  const withPlaceholders = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match: string, label: string, href: string) => {
     const safe = safeHref(href)
     if (safe === '') return match
     const target = previewHref(safe, baseDir)
-    return '<a href="' + target + '" target="_blank" rel="noopener noreferrer">' + label + '</a>'
+    anchors.push('<a href="' + escapeHtml(target) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(label) + '</a>')
+    return '\u0000link' + String(anchors.length - 1) + '\u0000'
   })
+  let out = escapeHtml(withPlaceholders)
   out = out.replace(/`([^`]+)`/g, '<code>$1</code>')
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>')
+  out = out.replace(/\u0000link(\d+)\u0000/g, (_match: string, index: string) => anchors[Number(index)] ?? '')
   return out
 }
 
