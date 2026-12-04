@@ -5391,8 +5391,8 @@ NEXT_LIMIT = 3
 OVERVIEW_TODO_LIMIT = 5
 OVERVIEW_FILE = "overview.md"
 # 工作区根目录：库里其他命令（watch/inbox/threads）也读它，别删。
-FLEET_WORKSPACE = (os.environ.get("FLEET_WORKSPACE")
-                   or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+FLEET_WORKSPACE = os.path.expanduser(
+    str(os.environ.get("FLEET_WORKSPACE") or _config_path("core", "workspace") or HOME))
 # waiting_on 的合法值："" = 无（不等人）。中英文写法都收。
 WAITING_ON_VALUES = {"user": "用户", "dev": "dev 环境", "prod": "生产环境", "": "无"}
 WAITING_ON_ALIASES = {
