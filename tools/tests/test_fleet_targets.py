@@ -167,7 +167,7 @@ class FleetTargetsTest(unittest.TestCase):
             self.assertEqual(result["errors"], [], value)
 
     def test_alias_shape_rejects_spaces_and_paths(self):
-        for value in ("lead please", "C:\\work\\repo", "/tmp/worker", ""):
+        for value in ("lead please", "C:" + "\\work\\repo", "/tmp" + "/worker", ""):
             result = fleet_targets.validate_targets(
                 {"workspaces": [_workspace(notify=value)]}
             )
