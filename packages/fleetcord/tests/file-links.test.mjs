@@ -346,6 +346,21 @@ test('renderMarkdown renders headings, emphasis, code and safe links', () => {
   assert.ok(html.includes('<a href="https://example.com/a.md" target="_blank" rel="noopener noreferrer">文档</a>'))
 })
 
+test('inline code spans stay literal and balanced-paren URLs survive', () => {
+  const code = renderMarkdown('`**literal**` and `[x](docs/a.md)`')
+  assert.ok(code.includes('<code>**literal**</code>'))
+  assert.ok(code.includes('<code>[x](docs/a.md)</code>'))
+  assert.ok(!code.includes('<strong>'))
+  assert.ok(!code.includes('<a href'))
+
+  const wiki = renderMarkdown('[wiki](https://en.wikipedia.org/wiki/Foo_(bar))')
+  assert.ok(wiki.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)"'))
+
+  const labelled = renderMarkdown('[`code`](docs/a.md)', '/repo/readme.md')
+  assert.ok(labelled.includes('<a href="/repo/docs/a.md"'))
+  assert.ok(labelled.includes('<code>code</code></a>'))
+})
+
 test('renderMarkdown escapes raw HTML and drops unsafe link targets', () => {
   const html = renderMarkdown('<script>alert(1)</script>\n\n[x](javascript:alert(1))')
   assert.doesNotMatch(html, /<script>/)

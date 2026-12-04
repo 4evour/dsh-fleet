@@ -807,25 +807,39 @@ function previewHref(href: string, baseDir: string): string {
   return joinFilePath(baseDir, href)
 }
 
-/** Inline markdown: links, inline code, bold, italic. Raw HTML stays escaped. */
+/** Inline markdown: code spans, links, bold, italic. Raw HTML stays escaped. */
 function inlineMarkdown(text: string, baseDir = ''): string {
-  // Links are extracted from the raw text first, so their target (which may
-  // include the previewed file's directory) is HTML-escaped exactly once when
-  // the anchor is built. Everything else is escaped before the inline passes.
-  const anchors: string[] = []
-  const withPlaceholders = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match: string, label: string, href: string) => {
+  const tokens: string[] = []
+  const stash = (html: string): string => '\u0000t' + String(tokens.push(html) - 1) + '\u0000'
+
+  // 1. Code spans are literal: stash them before links/emphasis can rewrite
+  //    their content (`**x**` inside backticks must stay `**x**`).
+  let out = text.replace(/`([^`]+)`/g, (_match: string, code: string) => stash('<code>' + escapeHtml(code) + '</code>'))
+
+  // 2. Links: a destination may contain one level of balanced parentheses
+  //    (for example https://en.wikipedia.org/wiki/Foo_(bar)).
+  const renderLabel = (label: string): string => label
+    .split(/(\u0000t\d+\u0000)/)
+    .map((part) => {
+      const token = /^\u0000t(\d+)\u0000$/.exec(part)
+      return token === null ? escapeHtml(part) : (tokens[Number(token[1])] ?? '')
+    })
+    .join('')
+  out = out.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)/g, (match: string, label: string, href: string) => {
     const safe = safeHref(href)
     if (safe === '') return match
     const target = previewHref(safe, baseDir)
-    anchors.push('<a href="' + escapeHtml(target) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(label) + '</a>')
-    return '\u0000link' + String(anchors.length - 1) + '\u0000'
+    return stash(
+      '<a href="' + escapeHtml(target) + '" target="_blank" rel="noopener noreferrer">' + renderLabel(label) + '</a>',
+    )
   })
-  let out = escapeHtml(withPlaceholders)
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>')
+
+  // 3. Escape the remaining text, apply emphasis, then restore stashed HTML so
+  //    code spans and anchors are never re-parsed as Markdown.
+  out = escapeHtml(out)
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>')
-  out = out.replace(/\u0000link(\d+)\u0000/g, (_match: string, index: string) => anchors[Number(index)] ?? '')
-  return out
+  return out.replace(/\u0000t(\d+)\u0000/g, (_match: string, index: string) => tokens[Number(index)] ?? '')
 }
 
 /**
