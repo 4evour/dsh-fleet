@@ -204,7 +204,7 @@ test('heading-fragment document links resolve to the document itself', () => {
   assert.match(html, /href="\/repo\/docs\/a.md"/)
   // External targets keep their anchor.
   const external = renderMarkdown('[e](https://example.com/guide.md#section)')
-  assert.match(external, /href="https:\/\/example.com\/guide\.md#section"/)
+  assert.ok(external.includes('href="https://example.com/guide.md#section"'))
 })
 
 test('non-file clicks are ignored', () => {
@@ -263,7 +263,7 @@ test('relative links in a previewed Markdown resolve against that file directory
   )
   assert.match(html, /href="\/repo\/docs\/change-flow.md"/)
   assert.match(html, /href="\/repo\/spec\/x.md"/)
-  assert.match(html, /href="https:\/\/example.com\/a.md"/)
+  assert.ok(html.includes('href="https://example.com/a.md"'))
 })
 
 test('openFleetPreview renders markdown for .md files', async () => {
@@ -332,7 +332,7 @@ test('renderMarkdown renders headings, emphasis, code and safe links', () => {
   assert.match(html, /<strong>粗体<\/strong>/)
   assert.match(html, /<code>code<\/code>/)
   assert.match(html, /<ul><li>一项<\/li><\/ul>/)
-  assert.match(html, /<a href="https:\/\/example.com\/a.md" target="_blank" rel="noopener noreferrer">文档<\/a>/)
+  assert.ok(html.includes('<a href="https://example.com/a.md" target="_blank" rel="noopener noreferrer">文档</a>'))
 })
 
 test('renderMarkdown escapes raw HTML and drops unsafe link targets', () => {
@@ -353,7 +353,7 @@ test('renderMarkdown refuses scheme-like targets that merely end in a file exten
     assert.doesNotMatch(html, /<a /, target)
   }
   const safe = renderMarkdown('[ok](D:/repo/docs/a.md)')
-  assert.match(safe, /href="D:\/repo\/docs\/a.md"/)
+  assert.ok(safe.includes('href="D:/repo/docs/a.md"'))
 })
 
 test('renderMarkdown escapes the preview directory when building relative hrefs', () => {
@@ -368,7 +368,7 @@ test('renderMarkdown escapes the preview directory when building relative hrefs'
 
 test('renderMarkdown escapes an href exactly once', () => {
   const html = renderMarkdown('[a](https://example.com/a?x=1&y=2)\n\n[<b>](foo.md)', '/repo/docs/readme.md')
-  assert.match(html, /href="https:\/\/example.com\/a\?x=1&amp;y=2"/)
+  assert.ok(html.includes('href="https://example.com/a?x=1&amp;y=2"'))
   assert.doesNotMatch(html, /&amp;amp;/)
   assert.match(html, /&lt;b&gt;/)
 })
