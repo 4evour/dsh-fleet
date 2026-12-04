@@ -790,10 +790,11 @@ function escapeHtml(value: string): string {
 /** Only http(s), mailto and file-like paths become anchors in the preview. */
 function safeHref(value: string): string {
   let url = value.trim()
-  // A heading fragment on a file link still targets the same document.
+  // External targets keep their section fragment.
+  if (/^(?:https?:|mailto:)/i.test(url)) return url
+  // A heading fragment on a local file link still targets the same document.
   const hash = url.indexOf('#')
   if (hash > 0 && looksLikeFilePath(url.slice(0, hash))) url = url.slice(0, hash)
-  if (/^(?:https?:|mailto:)/i.test(url)) return url
   // A Windows drive path (`D:/x.md`) is absolute, not a scheme; every other
   // explicit scheme (javascript:, data:, vbscript:, file:, ...) is refused,
   // even when the value happens to end with a known file extension.

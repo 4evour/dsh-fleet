@@ -202,6 +202,9 @@ test('heading-fragment document links resolve to the document itself', () => {
   assert.deepEqual(opened, ['D:/repo/docs/a.md'])
   const html = renderMarkdown('[x](docs/a.md#section)', '/repo/readme.md')
   assert.match(html, /href="\/repo\/docs\/a.md"/)
+  // External targets keep their anchor.
+  const external = renderMarkdown('[e](https://example.com/guide.md#section)')
+  assert.match(external, /href="https:\/\/example.com\/guide\.md#section"/)
 })
 
 test('non-file clicks are ignored', () => {
