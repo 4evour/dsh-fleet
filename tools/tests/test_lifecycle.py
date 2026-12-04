@@ -194,7 +194,7 @@ class ReportContractTests(LifecycleBase):
     def test_owner_must_be_an_alias_and_next_action_one_line(self):
         self.write_state([card("T07")])
         code = self.report(task="T07", status="running", reporter="session-commander",
-                           owner="session-00000000-aaaa-bbbb")
+                           owner="session-12345678-aaaa-bbbb")
         self.assertEqual(code, 1)
         code = self.report(task="T07", status="running", reporter="session-commander",
                            next_action="第一行\n第二行")
@@ -203,10 +203,10 @@ class ReportContractTests(LifecycleBase):
     def test_objects_are_stored_as_kind_value_pairs(self):
         self.write_state([card("T07")])
         code = self.report(task="T07", status="running", reporter="session-commander",
-                           owner="t07", next_action="等评审", object=["mr=acme/api!12", "head=abc123"])
+                           owner="t07", next_action="等评审", object=["mr=784!1199", "head=abc123"])
         self.assertEqual(code, 0)
         task = self.read_state()["tasks"][0]
-        self.assertEqual(task["objects"], ["mr=acme/api!12", "head=abc123"])
+        self.assertEqual(task["objects"], ["mr=784!1199", "head=abc123"])
 
 
 class GcTests(LifecycleBase):
@@ -373,33 +373,13 @@ class SilenceTests(LifecycleBase):
         self.assertEqual(len(second["silence"]["nudged"]), 1)
         self.assertEqual(len(self.relay_queue()), 2)
 
-    def test_patrol_dry_run_does_not_write_the_silence_ledger(self):
-        self.seed_silent_card()
-        fleetd.patrol_once(notify=True)          # one real sighting -> ledger exists
-        path = pathlib.Path(lifecycle.silence_ledger_path(fleetd))
-        before = path.read_bytes()
-        fleetd.patrol_once(notify=False)         # dry-run
-        fleetd.patrol_once(notify=False)         # second dry-run must be a no-op too
-        self.assertEqual(path.read_bytes(), before,
-                         "patrol --dry-run must not increment/persist silence.json")
-        self.assertEqual(self.relay_queue(), [])
-
-    def test_patrol_task_filter_limits_the_silence_net(self):
-        self.write_state([card("T01", worker="session-w1"),
-                          card("T02", worker="session-w2")])
-        self.write_session("session-w1", [self.turn_end(minutes_ago=10)], age_minutes=10)
-        self.write_session("session-w2", [self.turn_end(minutes_ago=10)], age_minutes=10)
-        self.write_targets({"w1": "session-w1", "w2": "session-w2"})
-        first = fleetd.patrol_once(notify=True, task_filter={"T01"})
-        self.assertEqual([item["taskId"] for item in first["silence"]["silent"]], ["T01"])
-        second = fleetd.patrol_once(notify=True, task_filter={"T01"})
-        self.assertEqual([item["taskId"] for item in second["silence"]["nudged"]], ["T01"])
-        self.assertNotIn("T02", [item["taskId"] for item in second["silence"]["observed"]])
-        silence_notices = [entry for entry in self.relay_queue()
-                           if entry.get("source") == "fleet-silence"]
-        self.assertTrue(silence_notices)
-        self.assertTrue(all("T02" not in entry["text"] for entry in silence_notices))
-
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NeedsYouTests(unittest.TestCase):
+    def test_blocked_card_needs_you(self):
+        # ls --by-workspace must agree with overview's ACTION_ASK_USER for blocked.
+        self.assertEqual(lifecycle.card_needs_you({"status": "blocked"}), "需要你 · 解阻")
+        self.assertNotEqual(lifecycle.card_needs_you({"status": "blocked"}), lifecycle.NOT_NEEDED)

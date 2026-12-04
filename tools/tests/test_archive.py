@@ -10,7 +10,11 @@ Contract:
   * both writes go through the sidecar's state.lock + atomic tmp+rename;
   * an old state.json without the field reads and archives fine;
   * repeating either command is idempotent (`changed: false`), and an unknown
-    task is invalid input (exit code 1), not a state failure.
+    task is invalid input (exit code 1), not a state failure;
+  * T228 gate: archive refuses a card without `userConfirmedAt` (exit 1, no
+    write), succeeds after `confirm`/`--user-confirmed`, and `--force` without
+    `--reason` is refused while a forced archive is audited;
+  * `--restore` is never gated (it is the recovery path).
 """
 import argparse
 import contextlib
@@ -26,6 +30,7 @@ TOOLS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
 import fleetd  # noqa: E402
+import fleet_task_archive  # noqa: E402
 
 
 class ArchiveTestBase(unittest.TestCase):
@@ -81,15 +86,23 @@ class ArchiveTestBase(unittest.TestCase):
         task = {
             "id": "T01",
             "title": "归档测试卡",
-            "workspace": "D:/w",
+            "workspace": "/work/w",
             "workerSessionId": "session-w1",
             "reporterSessionId": "session-commander",
             "status": "passed",
             "round": 2,
             "updatedAt": "2026-01-01T00:00:00.000Z",
             "acceptance": {"passed": 2, "failed": 0},
+            # Confirmed by default so the pre-T228 visibility tests keep testing
+            # archive/restore itself; the gate tests below remove this stamp.
+            "userConfirmedAt": "2026-01-01T00:00:00.000Z",
         }
         task.update(overrides)
+        return task
+
+    def unconfirmed_card(self, **overrides):
+        task = self.card(**overrides)
+        task.pop("userConfirmedAt", None)
         return task
 
 
@@ -197,5 +210,201 @@ class ArchiveTests(ArchiveTestBase):
         self.assertIsNone(payload["archivedAt"])
 
 
+class ArchiveConfirmationGateTests(ArchiveTestBase):
+    """T228: no userConfirmedAt -> no archive; --force is an audited exception."""
+
+    @staticmethod
+    def archive_args(**overrides):
+        values = dict(task="T01", restore=False, json=False,
+                      user_confirmed=False, force=False, reason=None)
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    @staticmethod
+    def confirm_args(**overrides):
+        values = dict(task="T01", note=None, json=False)
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def test_archive_without_confirmation_is_refused_without_writing(self):
+        self.seed_state([self.unconfirmed_card()])
+        before = self.state_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = fleetd.command_archive(self.archive_args())
+        self.assertEqual(code, 1)
+        message = err.getvalue()
+        self.assertIn("no userConfirmedAt", message)
+        self.assertIn("fleetd confirm --task T01", message)
+        self.assertIn("--force --reason", message)
+        self.assertEqual(self.state_bytes(), before, "a refused archive must not touch state")
+        self.assertNotIn("archivedAt", self.task_of())
+        self.assertNotIn("userConfirmedAt", self.task_of())
+
+    def test_confirm_then_archive_succeeds(self):
+        self.seed_state([self.unconfirmed_card()])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_confirm(self.confirm_args(note="用户确认可以归档"))
+        self.assertEqual(code, 0)
+        self.assertIn("confirmed T01", out.getvalue())
+        task = self.task_of()
+        self.assertIsInstance(task["userConfirmedAt"], str)
+        self.assertEqual(task["userConfirmedSource"], "fleetd confirm")
+        self.assertEqual(task["userConfirmedNote"], "用户确认可以归档")
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_archive(self.archive_args())
+        self.assertEqual(code, 0)
+        task = self.task_of()
+        self.assertIn("archivedAt", task)
+        self.assertEqual(task["userConfirmedAt"], self.read_state()["tasks"][0]["userConfirmedAt"])
+
+        # Repeating confirm is idempotent and keeps the first timestamp.
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(fleetd.command_confirm(self.confirm_args()), 0)
+        self.assertEqual(self.task_of()["userConfirmedAt"], task["userConfirmedAt"])
+
+    def test_archive_user_confirmed_stamps_and_folds_in_one_write(self):
+        self.seed_state([self.unconfirmed_card()])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_archive(self.archive_args(user_confirmed=True))
+        self.assertEqual(code, 0)
+        task = self.task_of()
+        self.assertIn("archivedAt", task)
+        self.assertIsInstance(task["userConfirmedAt"], str)
+        self.assertEqual(task["userConfirmedSource"], "archive --user-confirmed")
+
+    def test_force_without_reason_is_refused(self):
+        self.seed_state([self.unconfirmed_card()])
+        before = self.state_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = fleetd.command_archive(self.archive_args(force=True))
+        self.assertEqual(code, 1)
+        self.assertIn("--reason", err.getvalue())
+        self.assertEqual(self.state_bytes(), before)
+        self.assertFalse(os.path.exists(fleetd.archive_overrides_path()))
+
+    def test_force_with_reason_archives_and_writes_the_audit_line(self):
+        self.seed_state([self.unconfirmed_card(title="例外归档")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_archive(
+                self.archive_args(force=True, reason="用户口头同意但来不及确认"))
+        self.assertEqual(code, 0)
+        task = self.task_of()
+        self.assertIn("archivedAt", task)
+        self.assertNotIn("userConfirmedAt", task, "--force is not a user confirmation")
+        self.assertEqual(task["archiveForceReason"], "用户口头同意但来不及确认")
+        audit = fleetd.archive_overrides_path()
+        self.assertTrue(os.path.exists(audit))
+        with open(audit, "r", encoding="utf-8") as handle:
+            records = [json.loads(line) for line in handle if line.strip()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["taskId"], "T01")
+        self.assertEqual(records[0]["reason"], "用户口头同意但来不及确认")
+        self.assertEqual(records[0]["title"], "例外归档")
+        self.assertEqual(records[0]["via"], "fleetd archive --force")
+
+    def test_restore_is_not_gated(self):
+        self.seed_state([self.unconfirmed_card(archivedAt="2026-01-02T00:00:00.000Z")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_archive(self.archive_args(restore=True))
+        self.assertEqual(code, 0)
+        self.assertNotIn("archivedAt", self.task_of())
+
+    def test_json_payload_reports_confirmation_and_force(self):
+        self.seed_state([self.unconfirmed_card()])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_archive(self.archive_args(user_confirmed=True, json=True))
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["forced"])
+        self.assertIsInstance(payload["userConfirmedAt"], str)
+        self.assertIsNone(payload["overrideLog"])
+
+    def test_confirm_unknown_task_is_invalid_input(self):
+        self.seed_state([self.card()])
+        before = self.state_bytes()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = fleetd.command_confirm(self.confirm_args(task="T99"))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.state_bytes(), before)
+
+
+class TaskArchiveRestoreTest(unittest.TestCase):
+    """`fleet_task_archive.py --restore` must survive the next gc pass."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name)
+        self._saved = {name: getattr(fleetd, name)
+                       for name in ("HOME", "SESSIONS", "TARGETS_FILE", "SPAWN_PENDING")}
+        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.SESSIONS = str(self.root / "sessions")
+        fleetd.TARGETS_FILE = str(self.root / "targets.json")
+        fleetd.SPAWN_PENDING = str(self.root / "spawn-pending.jsonl")
+        os.makedirs(fleetd.HOME, exist_ok=True)
+        os.makedirs(fleetd.SESSIONS, exist_ok=True)
+        self.addCleanup(self._restore)
+        import fleet_task_archive
+        self.mod = fleet_task_archive
+        self._saved_archive_dir = fleet_task_archive.ARCHIVE_DIR
+        fleet_task_archive.ARCHIVE_DIR = str(self.root / "state")
+        os.makedirs(fleet_task_archive.ARCHIVE_DIR, exist_ok=True)
+
+    def _restore(self):
+        for name, value in self._saved.items():
+            setattr(fleetd, name, value)
+        self.mod.ARCHIVE_DIR = self._saved_archive_dir
+
+    def test_restore_bumps_updated_at_and_gc_does_not_rearchive(self):
+        old = "2020-01-01T00:00:00.000Z"
+        state = {
+            "version": 2, "commanderSessionId": "session-commander", "briefings": {},
+            "tasks": [], "hiddenSessions": [], "updatedAt": old,
+        }
+        (pathlib.Path(fleetd.HOME) / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        archive = self.root / "state" / "task-archive-test.json"
+        archive.write_text(json.dumps({"version": 1, "tasks": [{
+            "id": "T01", "status": "passed", "updatedAt": old,
+            "archivedAt": "2020-01-02T00:00:00.000Z", "archiveReason": "gc",
+        }]}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.mod.do_restore(argparse.Namespace(restore=str(archive)))
+        self.assertEqual(code, 0)
+        restored = json.loads((pathlib.Path(fleetd.HOME) / "state.json").read_text(encoding="utf-8"))["tasks"][0]
+        self.assertNotEqual(restored["updatedAt"], old)
+        self.assertNotIn("archivedAt", restored)
+        self.assertNotIn("archiveReason", restored)
+        plan, _hours = fleetd.lifecycle().compute_archive_plan(fleetd, {"tasks": [restored]})
+        self.assertEqual(plan, [], "restored card must not be re-archived by gc")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TaskArchiveFileRestoreTest(ArchiveTestBase):
+    def test_restore_clears_old_confirmation_and_force_fields(self):
+        self.seed_state([])
+        archive = self.root / "archive.json"
+        archive.write_text(json.dumps({"tasks": [{
+            "id": "T01", "title": "old", "status": "passed",
+            "archivedAt": "2026-01-01T00:00:00.000Z",
+            "userConfirmedAt": "2026-01-01T00:00:00.000Z",
+            "userConfirmedSource": "fleetd confirm",
+            "userConfirmedNote": "old OK",
+            "archiveForceReason": "old force",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+        }]}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = fleet_task_archive.do_restore(argparse.Namespace(restore=str(archive)))
+        self.assertEqual(code, 0)
+        task = self.read_state()["tasks"][0]
+        for field in ("archivedAt", "userConfirmedAt", "userConfirmedSource",
+                      "userConfirmedNote", "archiveForceReason"):
+            self.assertNotIn(field, task, field)

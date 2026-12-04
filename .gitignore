@@ -32,3 +32,8 @@ npm-debug.log*
 Thumbs.db
 .idea/
 .vscode/
+
+
+# Fleet tooling: local backups and scratch output
+*.bak-*
+tools/tests/.coverage

@@ -241,7 +241,7 @@ class UpsertTests(TempHomeMixin):
         self.make_session_dir("session-old")
         self.make_session_dir("session-worker-9")
         existing = [{
-            "id": "T01", "title": "旧标题", "workspace": "D:/w",
+            "id": "T01", "title": "旧标题", "workspace": "/work/w",
             "workerSessionId": "session-old", "reporterSessionId": "session-commander",
             "status": "running", "round": 3, "updatedAt": "2026-01-01T00:00:00.000Z",
         }]
@@ -251,7 +251,7 @@ class UpsertTests(TempHomeMixin):
         )
         self.assertEqual(task["title"], "新标题")
         self.assertEqual(task["status"], "passed")
-        self.assertEqual(task["workspace"], "D:/w")
+        self.assertEqual(task["workspace"], "/work/w")
         self.assertEqual(task["workerSessionId"], "session-old")
         self.assertEqual(task["reporterSessionId"], "session-commander")
         self.assertEqual(task["round"], 2)

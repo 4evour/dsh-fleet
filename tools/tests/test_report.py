@@ -109,9 +109,9 @@ class NewTaskTests(ReportTestBase):
         result = fleetd.apply_report(
             task_id="t07",
             status="验收中",
-            title="MCP 权限配置页 #123",
+            title="MCP 权限配置页 #4036",
             acceptance="3/5",
-            note="评审 0 blocking，等 pipeline",
+            note="AICR 0 blocking，等 pipeline",
             evidence=[missing],
             round_number=2,
         )
@@ -119,13 +119,13 @@ class NewTaskTests(ReportTestBase):
         self.assertEqual(result["taskId"], "T07")
         task = result["task"]
         self.assertEqual(task["status"], "verifying")
-        self.assertEqual(task["title"], "MCP 权限配置页 #123")
+        self.assertEqual(task["title"], "MCP 权限配置页 #4036")
         self.assertEqual(task["acceptance"], {"passed": 3, "failed": 2})
         self.assertEqual(task["round"], 2)
         self.assertEqual(task["workerSessionId"], "")
         self.assertEqual(task["reporterSessionId"], "session-commander")
         self.assertEqual(task["source"], "fleetd-report")
-        self.assertEqual(task["note"], "评审 0 blocking，等 pipeline")
+        self.assertEqual(task["note"], "AICR 0 blocking，等 pipeline")
         self.assertEqual(task["noteAt"], task["reportedAt"])
         self.assertEqual(task["updatedAt"], task["reportedAt"])
         self.assertEqual([item["path"] for item in task["evidence"]], [os.path.abspath(missing)])
@@ -174,7 +174,7 @@ class PartialUpdateTests(ReportTestBase):
         return {
             "id": "T01",
             "title": "旧标题",
-            "workspace": "D:/w",
+            "workspace": "/work/w",
             "workerSessionId": "session-worker-1",
             "reporterSessionId": "session-old-reporter",
             "status": "running",
@@ -195,7 +195,7 @@ class PartialUpdateTests(ReportTestBase):
         self.assertEqual(task["acceptance"], {"passed": 2, "failed": 0})
         # Untouched fields survive, including ones this command does not know.
         self.assertEqual(task["title"], "旧标题")
-        self.assertEqual(task["workspace"], "D:/w")
+        self.assertEqual(task["workspace"], "/work/w")
         self.assertEqual(task["workerSessionId"], "session-worker-1")
         self.assertEqual(task["round"], 3)
         self.assertEqual(task["lastEventSeqBySession"], {"session-reporter": 5})
@@ -336,6 +336,20 @@ class EvidenceTests(ReportTestBase):
         many = [str(self.root / ("e%02d" % index)) for index in range(20)]
         with self.assertRaises(fleetd.ReportError):
             fleetd.apply_report(task_id="T01", status="verifying", evidence=many)
+
+    def test_string_evidence_survives_a_later_append(self):
+        self.seed_state(tasks=[{
+            "id": "T01", "title": "t", "status": "running", "round": 1,
+            "acceptance": {"passed": 0, "failed": 0},
+            "evidence": ["log://t20/1"],
+        }])
+        real = str(self.root / "new.json")
+        pathlib.Path(real).write_text("{}", encoding="utf-8")
+        fleetd.apply_report(task_id="T01", status="verifying", evidence=[real])
+        task = self.task_of(self.read_state(), "T01")
+        paths = [item["path"] for item in task["evidence"]]
+        self.assertIn("log://t20/1", paths)
+        self.assertIn(os.path.abspath(real), paths)
 
     def test_strict_evidence_rejects_missing_path(self):
         self.seed_state()

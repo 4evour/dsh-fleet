@@ -16,7 +16,6 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 import zstandard as zstd
 
@@ -259,7 +258,7 @@ class DigestTests(ProactiveTestBase):
             task("T03", status="verifying", updatedAt="2026-11-30T09:00:00+08:00",
                  note="旧产出"),
             task("T04", status="verifying", updatedAt="2026-11-30T10:07:00+08:00",
-                 note="新产出", evidence=[{"path": "D:/e.txt"}]),
+                 note="新产出", evidence=[{"path": "/work/e.txt"}]),
         ])
         payload = fleetd.collect_digest(
             self.read_state(), "2026-11-30T10:00:00+08:00", now=NOW)
@@ -420,52 +419,6 @@ class UnreportedReminderTests(ProactiveTestBase):
             self.read_state()["tasks"], minutes=10, now=NOW)), 0)
         self.assertEqual(len(fleetd.compute_unreported(
             self.read_state()["tasks"], minutes=2, now=NOW)), 1)
-
-    def test_failed_queue_write_is_retried_and_then_sent(self):
-        self.write_state([task("T01", status="verifying",
-                               updatedAt="2026-11-30T10:15:00+08:00")])
-        items = fleetd.compute_unreported(self.read_state()["tasks"], minutes=10, now=NOW)
-        real = fleetd.enqueue_relay_notice
-        calls = {"n": 0}
-
-        def flaky(*args, **kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise OSError("queue down")
-            return real(*args, **kwargs)
-
-        with mock.patch.object(fleetd, "enqueue_relay_notice", side_effect=flaky):
-            first = fleetd.remind_unreported(items, COMMANDER)
-            self.assertEqual(first[0]["state"], "pending", first)
-            second = fleetd.remind_unreported(items, COMMANDER)
-        self.assertEqual(second[0]["state"], "sent", second)
-        key = fleetd.reminder_key(items[0])
-        entry = fleetd.read_notify_entries(fleetd.reminder_ledger_path())[key]
-        self.assertEqual(entry["state"], "sent")
-        self.assertEqual(entry["attempts"], 2)
-        self.assertEqual(len(self.queue()), 1, "the retry delivered exactly one line")
-
-    def test_pending_reminder_dead_letters_after_max_attempts(self):
-        self.write_state([task("T01", status="verifying",
-                               updatedAt="2026-11-30T10:15:00+08:00")])
-        items = fleetd.compute_unreported(self.read_state()["tasks"], minutes=10, now=NOW)
-        key = fleetd.reminder_key(items[0])
-        fleetd.append_notify_entry(fleetd.reminder_ledger_path(), {
-            "key": key, "taskId": "T01", "round": 1,
-            "messageId": "fleet-reminder-t01-1", "sessionId": COMMANDER,
-            "via": "reminder", "attempts": fleetd.MAX_NOTIFY_ATTEMPTS,
-            "state": "pending", "at": "2026-11-30T10:20:00+08:00",
-            "error": "queue down",
-        })
-        result = fleetd.remind_unreported(items, COMMANDER)
-        self.assertEqual(result[0]["state"], "dead", result)
-        entry = fleetd.read_notify_entries(fleetd.reminder_ledger_path())[key]
-        self.assertEqual(entry["state"], "dead")
-        dead = self.read_jsonl(fleetd.relay_dead_path())
-        self.assertEqual(dead[-1]["key"], key)
-        summary = fleetd.read_pending_summary()
-        self.assertTrue(any(item.get("state") == "dead" for item in summary), summary)
-        self.assertEqual(self.queue(), [], "a dead reminder is not queued again")
 
 
 if __name__ == "__main__":

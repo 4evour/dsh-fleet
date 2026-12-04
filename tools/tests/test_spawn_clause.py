@@ -106,7 +106,9 @@ class ClauseInjectionTests(SpawnClauseTestBase):
         prompt = block.split("\n", 1)[1]
         first_line = prompt.splitlines()[0]
         self.assertTrue(first_line.startswith(fleetd.REPORT_CLAUSE_MARK), first_line)
-        self.assertIn("python tools/fleetd.py report --task T16", first_line)
+        self.assertIn("report --task T16", first_line)
+        self.assertIn(os.path.abspath(str(TOOLS / "fleetd.py")), first_line,
+                      "spawn clause must use an absolute path so a cross-workspace worker can run it")
         self.assertIn("--status <...>", first_line)
         self.assertIn("--acceptance <N/M>", first_line)
         self.assertIn("--note <...>", first_line)

@@ -1,10 +1,13 @@
 #!/usr/bin/env python
-# fleetcord / fleetd — task cards + events + CLI for long-running coding agents.
-# Before editing run `python -m py_compile tools/fleetd.py` and
-# `python -m pytest tools/tests -q`.
-"""fleetd — Fleetcord sidecar CLI.
+# 并发约定：同一时间只允许一个 worker 编辑本文件；改动前后必须跑 py_compile + pytest。
+# Concurrency convention: ONE worker at a time may edit this file. Before and after
+# every edit run `python -m py_compile tools/fleetd.py` and `python -m pytest tools/tests -q`.
+# Reason: T180/T181/T184 edited it concurrently on 2026-12-01 and broke `report`
+# (`NameError: apply_report_contract`); the same window left `ls` and `watch`
+# unimplemented while their thin wrappers already pointed at them.
+"""fleetd — Fleet sidecar CLI.
 
-Why this exists: the DSH host drains `<fleet home>/relay-queue.jsonl` every
+Why this exists: the DSH host drains `~/.dsh/fleetcord/relay-queue.jsonl` every
 1.5 s and injects each line into the target live session. That file bridge lets
 the commander (or any local script) wake conversations without the browser
 cookie. `send` only queues the line: delivery needs the DSH host (plugin loaded)
@@ -15,14 +18,17 @@ those files, so updating it does NOT require restarting DSH.
 
 Commands
   status                 one line per tracked conversation: last activity + last assistant snippet
-  send <target> <text>   queue a message for a live session (target = T02 / alias / session id)
+  send <target> <text> [--queue]
+                         deliver a message: native DSH steer into the running turn,
+                         relay queue as fallback; `--queue` forces the next-turn relay
+                         (target = T02 / alias / session id)
   log [-n N]             tail relay-log.jsonl
   targets                print the alias table
   register <alias> <session-id>
                          register an existing DSH session under an alias (then `send` works)
   spawn <alias> --cwd DIR --title TITLE --prompt TEXT
                          create a new DSH session, register it under <alias>, and deliver
-                         the first prompt (file bridge through the fleetcord DSH bundle)
+                         the first prompt (file bridge through the fleetcord host plugin)
   report --task T07 --status verifying [--acceptance 3/5] [--note TEXT]
          [--evidence PATH ...] [--title TEXT] [--worker ALIAS] [--round N]
          [--reporter SESSION] [--force] [--strict-evidence] [--json] [--dry-run]
@@ -31,14 +37,19 @@ Commands
                          report block for new work; only named fields are touched).
                          Card contract: owner + one-line next_action warn when missing,
                          `--strict` refuses the write instead of warning
-  archive --task T07 [--restore] [--json]
+  confirm --task T07 [--note TEXT] [--json]
+                         stamp the user's explicit OK (`userConfirmedAt`) on one card;
+                         `archive` refuses cards without it (T228)
+  archive --task T07 [--restore] [--user-confirmed] [--force --reason TEXT] [--json]
                          mark one card as archived (or clear the mark) without
-                         deleting it; the host also auto-archives terminal cards
-                         older than FLEET_ARCHIVE_HOURS (default 24)
+                         deleting it. Gate: the card must carry `userConfirmedAt`
+                         (`fleetd confirm` or `--user-confirmed`); a forced
+                         exception needs `--force --reason` and is audited in
+                         `archive-overrides.jsonl`. The host also auto-archives
+                         terminal cards older than FLEET_ARCHIVE_HOURS (default 24)
   gc [--dry-run | --apply] [--archive-hours H] [--task T07] [--json]
                          lifecycle cleanup (dry-run is the default): archive passed
-                         cards older than H. Stuck-worker detection lives in
-                         `sweep` / `patrol`, not here. Exit 0=clean 2=drift 3=state error
+                         cards older than H. Exit 0=clean 2=drift 3=state error
   sweep [--json] [--apply] [--task T07] [--session SESSION]
         [--minutes M] [--strikes N] [--no-nudge]
                          list cards whose bound worker's log ends with `turn/end`
@@ -56,12 +67,41 @@ Commands
                          下一步）+ 跨工作区待办 ≤5 条；--write 覆盖 state\\overview.md
   next [--limit N] [--json]
                          极简：只列 3 条「现在就该问用户 / 就该派」，不排队、不做依赖图
-  brief [--json]        接班简报（≤1200 字）：当前在忙 / 各工作区 / 待决策 / 硬规矩；
+  brief [--json]        接班简报（≤2000 字）：当前在忙 / 各工作区 / 待决策 / 硬规矩 / 待你确认；
                          可直接作为新总监工会话的首条消息
+  req add --quote "原话" --requirement "可验收的一句话" [--card T07] [--status S] [--evidence PATH]
+  req list [--pending] [--status S] [--json]
+  req confirm --id R01 [--json]
+  req landed --id R01 --evidence PATH [--evidence PATH ...] [--json]
+  req status --id R01 --status pending|landed|blocked [--json]
+  req audit [--json]     用户要求台账（state\\requirements.json）：未落地 / 已落地但未经用户确认 /
+                         已落地无 evidence；brief ⑦ 与 overview 末行读同一份审计，watch 只在变化时推
   patrol [--minutes N] [--json] [--task T07] [--dry-run]
                          detect blocked/stalled workers and remind the commander
                          about completed/blocked cards nobody reported;
                          --dry-run only prints (no ledger, no relay write)
+  beat --once [--stale-seconds N] [--dead-seconds N] [--no-notify] [--dry-run] [--json]
+  beat --task T07 --note "一句话进度" [--json]
+                         worker heartbeat. `--once`: read every bound worker's session
+                         log (last event time/kind + open tool call) into
+                         state/fleet_watch/beats.jsonl; idle > 5 min -> beat-stale,
+                         > 15 min -> beat-dead, both notify lead. `--task/--note`:
+                         active one-line progress, writes card lastBeatAt + beats.jsonl.
+  interject <alias|session> "一句话指令" [--wait-seconds N] [--json]
+                         deliver one instruction into the CURRENT turn through DSH
+                         `session/prompt` mode=steer (same turn, next step). Falls
+                         back to cancel+resend, then the relay queue, and says so
+                         (degraded/exit 3). A session blocked on ask_user_question is
+                         refused immediately with "建议换人" (exit 2), never queued.
+  preflight --repo PATH [--base REF] [--json] [--timeout-min N]
+                         push 前硬前置检查：非 Go 仓库直接 skipped（exit 0）；Go 仓库依次跑
+                         go build ./...、go vet ./...、golangci-lint --new-from-rev=<base>，
+                         全过 0 / 有违规 2 / 命令缺失、超时或基线取不到 3
+  push --repo PATH [--remote NAME] [--branch NAME] [--force-with-lease]
+         [--no-review-gate] [--no-preflight] [--dry-run] [--json]
+                         先跑 preflight（Go 仓库），再查同 head 的 review approve 产物，都过才
+                         git push；--no-preflight 是唯一豁免（stderr 警告 + 写推送日志），
+                         --no-review-gate 只跳过 review 产物，两者互不替代
   parse-reports          scan today's session logs and upsert `**汇报 · T01 …**` blocks into state.json
   parse-reports --watch  same, every --interval seconds (default 3), so parser edits need no DSH restart
 
@@ -72,7 +112,7 @@ bridge; this sidecar owns the report parser. It never overwrites a card written 
 `report` (`source="fleetd-report"`): the watch log prints `skipped_report_source=<n>`
 so the migration is observable.
 
-Files owned by this command (all under `<fleet home>`, default `~/.dsh/fleetcord`):
+Files owned by this command (all under `<dsh home>/fleetcord`):
   state.json          task table; written atomically (tmp + rename) under `state.lock`
                       by both `report` and `parse-reports`
   parse-offsets.json  per-session byte offset + pending line + size/mtime (incremental scan)
@@ -93,15 +133,21 @@ Files owned by this command (all under `<fleet home>`, default `~/.dsh/fleetcord
   relay-wake.jsonl    host-owned turn-end ledger; read here so the host and this
                       sidecar claim the same taskId:round key exactly once
   relay-dead.jsonl    wake-ups that exhausted MAX_NOTIFY_ATTEMPTS (shared with the host)
+  state/fleet_watch/beats.jsonl       latest per-worker heartbeat snapshot (one line
+                      per bound worker, rewritten by `beat --once`, updated by `beat --task`)
+  state/fleet_watch/beat-events.jsonl append-only beat-stale/beat-dead audit trail
+  state/fleet_watch/interject.jsonl   append-only interject outcome (mid-turn? degraded?
+                      splice target, new turn, response snippet)
+  state/fleet_watch/heartbeat-ledger.json  per-workspace watch heartbeat dedupe
+                      (lastPushedAt/lastState; survives restarts)
 
-Environment overrides (see also ~/.config/fleetcord/config.json):
-  FLEET_CONFIG   config file (default ~/.config/fleetcord/config.json)
-  DSH_HOME       DSH base dir (default ~/.dsh); default state lives in <DSH_HOME>/fleetcord
-  FLEET_HOME     override the fleetcord state directory
-  FLEET_WORKSPACE override the workspace root used by overview/brief
+Environment overrides (tests / side-by-side verification):
+  FLEET_CONFIG   path to config.json (default ~/.config/fleetcord/config.json)
+  DSH_HOME       base dir (default ~/.dsh); state lives in <DSH_HOME>/fleetcord
+  FLEET_HOME     override just the fleetcord dir
   FLEET_SESSIONS override the session-log directory (default <DSH_HOME>/sessions)
-  FLEET_TARGETS  override the alias table (default <FLEET_HOME>/targets.json)
   FLEET_LOCK_TIMEOUT  seconds `report` waits for state.lock (default 10)
+  FLEET_REVIEW_DIR    local review gate directory (default ~/local-review)
 """
 import argparse
 import base64
@@ -115,9 +161,11 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -194,7 +242,8 @@ SPAWN_PENDING = os.path.join(HOME, "spawn-pending.jsonl")
 MAX_SPAWN_PROMPT = 64 * 1024
 MAX_SPAWN_TITLE = 200
 SPAWN_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-TARGETS_FILE = os.environ.get("FLEET_TARGETS") or os.path.join(HOME, "targets.json")
+TARGETS_FILE = (os.environ.get("FLEET_TARGETS")
+                or os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets.json"))
 
 STATE_FILE = "state.json"
 OFFSETS_FILE = "parse-offsets.json"
@@ -310,6 +359,39 @@ def resolve_target(name, targets):
     raise SystemExit("unknown target: %s (run `fleetd targets`)" % name)
 
 
+# T216: the commander session is addressed through two aliases. They used to
+# drift (lead pointed at the retired session while state.commanderSessionId had
+# moved), so heartbeats silently targeted an offline session until the fallback
+# kicked in. Keep both aliases checked against the single source of truth.
+COMMANDER_ROUTE_ALIASES = ("lead", "commander")
+
+
+def commander_route_issues(state, targets):
+    """Return human-readable drift between state.commanderSessionId and aliases.
+
+    An empty list means `lead`, `commander` and `state.commanderSessionId` all
+    name the same Session. `session-<uuid>` and `<uuid>` forms compare equal.
+    """
+    issues = []
+    commander = state.get("commanderSessionId") if isinstance(state, dict) else None
+    commander = commander.strip() if isinstance(commander, str) else ""
+    if not commander:
+        issues.append("state.commanderSessionId is empty")
+        return issues
+    if not isinstance(targets, dict):
+        issues = ["targets.json is not a JSON object"]
+        targets = {}
+    for alias in COMMANDER_ROUTE_ALIASES:
+        value = targets.get(alias)
+        value = value.strip() if isinstance(value, str) else ""
+        if not value:
+            issues.append("targets.%s is missing" % alias)
+        elif session_key(value) != session_key(commander):
+            issues.append("targets.%s=%s != state.commanderSessionId=%s"
+                          % (alias, value, commander))
+    return issues
+
+
 def session_key(session_id):
     """`session-<uuid>` and a bare `<uuid>` name the same Session (host/client agree)."""
     return session_id[8:] if session_id.startswith("session-") else session_id
@@ -370,7 +452,9 @@ def command_status(_args):
         if path is None:
             print("%s  (log not found)  %s" % (alias, session_id))
             continue
-        mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%H:%M:%S")
+        # 2026-12-03（T220）：带上日期。以前只印 HH:MM:SS，11-29 的时间会被读成
+        # 「今天 15:19–16:44」（T219 报告 §1.2 的误读根因）。
+        mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%m-%d %H:%M")
         events = tail_events(path)
         last_assistant = ""
         last_kind = ""
@@ -483,7 +567,35 @@ def command_log(args):
     return 0
 
 
-def command_targets(_args):
+def command_targets(args):
+    targets = load_targets()
+    if getattr(args, "check", False):
+        try:
+            state = _decode_state(_read_state_bytes())
+            issues = commander_route_issues(state, targets)
+        except (FleetdError, OSError) as error:
+            state = {}
+            issues = ["state.json unreadable: %s" % error]
+        commander = state.get("commanderSessionId") if isinstance(state, dict) else None
+        payload = {
+            "ok": not issues,
+            "commanderSessionId": commander,
+            "lead": targets.get("lead"),
+            "commander": targets.get("commander"),
+            "issues": issues,
+            "stateFile": state_path(),
+            "targetsFile": TARGETS_FILE,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif issues:
+            print("route: DRIFT")
+            print("  state.commanderSessionId = %s" % (commander or "-"))
+            for issue in issues:
+                print("  - %s" % issue)
+        else:
+            print("route: ok  commander=%s  lead=commander=state" % commander)
+        return 0 if not issues else 2
     for alias, session_id in sorted(load_targets().items()):
         print("%s  %s" % (alias, session_id))
     return 0
@@ -853,7 +965,7 @@ REPORT_CLAUSE_PLACEHOLDER = "<Txx>"
 # only writes a text summary leaves its card running and the commander has to
 # sweep manually.
 REPORT_CLAUSE_TEMPLATE = (
-    "【交付硬性要求】任务结束时必须执行 python tools/fleetd.py report --task %s "
+    "【交付硬性要求】任务结束时必须执行 python \"%s\" report --task %s "
     "--status <...> --acceptance <N/M> --note <...>，否则本轮按「未交付」处理，不进验收队列。"
 )
 SPAWN_TASK_ALIAS_RE = re.compile(r"^t-?(\d{1,4})$", re.IGNORECASE)
@@ -878,7 +990,8 @@ def derive_spawn_task_id(explicit, alias, title):
 
 
 def report_clause(task_id):
-    return REPORT_CLAUSE_TEMPLATE % (task_id or REPORT_CLAUSE_PLACEHOLDER)
+    return REPORT_CLAUSE_TEMPLATE % (os.path.abspath(__file__),
+                                     task_id or REPORT_CLAUSE_PLACEHOLDER)
 
 
 def inject_report_clause(prompt, task_id):
@@ -1463,6 +1576,19 @@ def session_dir_index():
     return index
 
 
+def session_dir_exists(session_id):
+    """Whether a session id has an on-disk Session directory.
+
+    Used by `fleet_state_repair --set-worker` to refuse a typo without loading
+    the whole state machine (`valid_worker` additionally rejects the
+    reporter/commander, which is not this check's job).
+    """
+    if not isinstance(session_id, str) or session_id.strip() == "":
+        return False
+    index = session_dir_index()
+    return bool(index is not None and session_key(session_id.strip()) in index)
+
+
 def valid_worker(worker, reporter=None, commander=None, index=None):
     """A worker binding is valid only when it exists and is not the reporter/commander."""
     index = session_dir_index() if index is None else index
@@ -1771,7 +1897,7 @@ def normalize_report_next_action(value):
 def apply_report_fields(task, owner, next_action, now_iso):
     """Optional card metadata: owner, one-line next action (the soft contract).
 
-    Nothing here is mandatory: a worker can always write
+    Nothing here is mandatory (T180 converged scope): a worker can always write
     its card, and the fields only make `fleetd ls` / the sidebar more readable.
     """
     if owner is not None:
@@ -1848,7 +1974,12 @@ def merge_report_evidence(existing, paths, now_iso, strict_evidence, warnings):
     seen = set()
     if isinstance(existing, list):
         for item in existing:
-            if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"] not in seen:
+            if isinstance(item, str) and item.strip() != "" and item not in seen:
+                # The plugin/host accept bare string evidence; keep it instead
+                # of dropping it when a new report appends a dict path.
+                entries.append({"path": item})
+                seen.add(item)
+            elif isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"] not in seen:
                 entries.append(dict(item))
                 seen.add(item["path"])
     for raw in paths:
@@ -1911,17 +2042,20 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
     # applying this write so the card does not lose information silently.
     if existing is not None:
         authority_entry = load_report_authority().get(task_id) or {}
-        if "note" not in task and isinstance(authority_entry.get("note"), str):
+        if note is None and not task.get("note") and isinstance(authority_entry.get("note"), str):
             task["note"] = authority_entry["note"]
             if isinstance(authority_entry.get("noteAt"), str):
                 task["noteAt"] = authority_entry["noteAt"]
-        if "evidence" not in task and isinstance(authority_entry.get("evidence"), list):
+        if evidence is None and not task.get("evidence") and isinstance(authority_entry.get("evidence"), list):
             task["evidence"] = [dict(item) for item in authority_entry["evidence"]
                                 if isinstance(item, dict)]
-        # `workspace` / `waiting_on` are report-owned too (not in the host whitelist).
-        if "workspace" not in task and isinstance(authority_entry.get("workspace"), str):
+        # `workspace` / `waiting_on` are report-owned too (not in the host
+        # whitelist). The host normalizes a missing value to "" — treat that as
+        # "missing", not as the user clearing it; an explicit `workspace=""` /
+        # `waiting_on=""` still wins because `workspace`/`waiting_on` is not None.
+        if workspace is None and not task.get("workspace") and isinstance(authority_entry.get("workspace"), str):
             task["workspace"] = authority_entry["workspace"]
-        if "waiting_on" not in task and isinstance(authority_entry.get("waiting_on"), str):
+        if waiting_on is None and not task.get("waiting_on") and isinstance(authority_entry.get("waiting_on"), str):
             task["waiting_on"] = authority_entry["waiting_on"]
     if title is not None:
         title = title.strip()
@@ -1971,15 +2105,18 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
     task["source"] = "fleetd-report"
     task["reportedAt"] = now_iso
     task["updatedAt"] = now_iso
+    # A new report is a new output: any earlier user confirmation is stale.
+    for stale_key in ("userConfirmedAt", "userConfirmedSource", "userConfirmedNote"):
+        task.pop(stale_key, None)
     # A new report is activity: a card folded away by the 24h sweep is brought
     # back to the default list instead of staying archived forever.
     task.pop("archivedAt", None)
-    # Legacy `stale` mark (older gc versions): a report is the worker speaking,
-    # so the mark (and its reason) must not survive it.
+    # `stale` is gc's mark for "worker idle + nothing moved"; a report is the
+    # worker speaking, so the mark (and its reason) must not survive it.
     task.pop("stale", None)
     task.pop("staleSince", None)
     task.pop("staleReason", None)
-    # Card metadata: owner alias + one-line next_action (+ workspace).
+    # Card metadata: owner alias + one-line next_action (+ workspace). T180
     # converged scope: nothing here is mandatory, so a worker can always write
     # its card; a missing field only warns (`--strict` refuses before the write).
     apply_report_contract(task, owner, next_action, now_iso, strict=strict, warnings=warnings)
@@ -2145,7 +2282,7 @@ def remember_report_authority(task_id, now_iso, tasks, warnings, task=None):
 # append-only (`state` = pending|sent|dead|skipped|ignored); the last line per
 # key wins, which needs no cross-process rewrite and tolerates a torn line.
 #
-# Self-write guard: a report whose reporter resolves to the commander is
+# Self-write guard (T114): a report whose reporter resolves to the commander is
 # NOT a wake-up — `--reporter` defaults to the commander, so an un-annotated
 # `fleetd report` is the commander writing its own summary. Such a trigger is
 # recorded as `skipped` (reason self/no worker/worker is commander) and queues
@@ -2359,7 +2496,7 @@ def notify_report(task, commander_session_id, via="report", pending=None, warnin
     `dead` or `skipped`. `duplicate` is the idempotency win: the key was
     already claimed by this sidecar or by the host's turn-end notice.
 
-    Self-write guard: a card written BY the commander must never wake
+    Self-write guard (T114): a card written BY the commander must never wake
     the commander. `--reporter` defaults to `state.commanderSessionId`, so an
     un-annotated `fleetd report` is a self-write by definition; the card also
     needs a real worker binding that is not the commander. Skipped triggers are
@@ -3292,31 +3429,8 @@ def reminder_text(item):
                 float(item.get("ageMinutes") or 0), item.get("reason") or "-"))
 
 
-def _dead_pending_summary(item, reason):
-    """Append a `dead` line for the pinned pending-summary entry (same key)."""
-    task_id = str(item.get("taskId", "")).upper()
-    round_number = int(item.get("round") or 0)
-    append_pending_summary({
-        "key": pending_key("unreported", task_id, round_number),
-        "kind": "unreported",
-        "taskId": task_id,
-        "round": round_number,
-        "title": item.get("title") or "",
-        "status": item.get("status") or "",
-        "workerSessionId": item.get("workerSessionId") or "",
-        "state": "dead",
-        "reason": reason,
-    })
-
-
 def remind_unreported(items, commander_session_id, warnings=None, state=None):
-    """One unresolved reminder per card+round; retry a failed queue write.
-
-    A `pending` reminder is retried on the next pass, up to MAX_NOTIFY_ATTEMPTS
-    (the same budget as report notifications). On exhaustion it is dead-lettered
-    to `relay-dead.jsonl` and the pinned pending-summary entry is marked `dead`,
-    so it neither retries forever nor silently disappears.
-    """
+    """One unresolved reminder per card+round; re-check the card before delivery."""
     results = []
     ledger = read_notify_entries(reminder_ledger_path())
     for item in items:
@@ -3335,41 +3449,27 @@ def remind_unreported(items, commander_session_id, warnings=None, state=None):
                                 "reason": "task-terminal", "resolvedKeys": resolved})
                 continue
         previous = find_unresolved_reminder(ledger, task_id, round_number)
-        if isinstance(previous, dict) and previous.get("state") == "sent":
+        if previous is not None:
             # One unresolved reminder per card+round, even if lastActivityAt
             # changed or a legacy timestamped key exists.
             continue
-        previous_attempts = int(previous.get("attempts") or 0) if isinstance(previous, dict) else 0
         task = {"id": task_id, "round": round_number,
                 "title": item.get("title"), "status": item.get("status"),
                 "workerSessionId": item.get("workerSessionId")}
-        key = reminder_key(item)
-        message_id = "fleet-reminder-" + key.replace(":", "-").lower()
-        base = {"key": key, "taskId": task_id, "round": round_number,
-                "messageId": message_id, "sessionId": commander_session_id,
-                "via": "reminder", "attempts": previous_attempts or 1}
-        if previous is None:
-            open_pending_summary("unreported", task, reason=item.get("reason"),
-                                 lastActivityAt=item.get("lastActivityAt"),
-                                 ageMinutes=item.get("ageMinutes"),
-                                 detail=item.get("detail"))
-        if isinstance(previous, dict) and previous.get("state") == "pending" \
-                and previous_attempts >= MAX_NOTIFY_ATTEMPTS:
-            reason = "retry limit reached (%d attempts)" % previous_attempts
-            dead = dict(base, attempts=previous_attempts, state="dead", at=iso_now(),
-                        reason=reason, error=previous.get("error"))
-            append_notify_entry(reminder_ledger_path(), dead)
-            dead_letter_notice(dead, reason)
-            _dead_pending_summary(item, reason)
-            results.append({"taskId": task_id, "state": "dead", "key": key,
-                            "attempts": previous_attempts, "reason": reason})
-            continue
-        attempts = previous_attempts + 1 if isinstance(previous, dict) else 1
-        base["attempts"] = attempts
+        pinned = open_pending_summary("unreported", task, reason=item.get("reason"),
+                                      lastActivityAt=item.get("lastActivityAt"),
+                                      ageMinutes=item.get("ageMinutes"),
+                                      detail=item.get("detail"))
         if not isinstance(commander_session_id, str) or commander_session_id.strip() == "":
             results.append({"taskId": task_id, "state": "skipped",
-                            "reason": "no commander session pinned", "pending": key})
+                            "reason": "no commander session pinned", "pending": pinned.get("key")})
             continue
+        key = reminder_key(item)
+        message_id = "fleet-reminder-" + key.replace(":", "-").lower()
+        attempts = int(previous.get("attempts") or 0) + 1 if previous and previous.get("state") == "pending" else 1
+        base = {"key": key, "taskId": task_id, "round": round_number,
+                "messageId": message_id, "sessionId": commander_session_id,
+                "via": "reminder", "attempts": attempts}
         try:
             enqueue_relay_notice(commander_session_id, reminder_text(item), message_id, {
                 "source": "fleet-reminder", "taskId": task_id,
@@ -3378,22 +3478,10 @@ def remind_unreported(items, commander_session_id, warnings=None, state=None):
             })
         except OSError as error:
             reason = "relay queue write failed: %s" % error
-            append_notify_entry(reminder_ledger_path(),
-                                dict(base, state="pending", at=iso_now(), error=reason))
+            append_notify_entry(reminder_ledger_path(), dict(base, state="pending", at=iso_now(), error=reason))
             if warnings is not None:
                 warnings.append("unreported reminder not queued: %s" % error)
-            if attempts >= MAX_NOTIFY_ATTEMPTS:
-                dead = dict(base, state="dead", at=iso_now(),
-                            reason="retry limit reached (%d attempts)" % attempts,
-                            error=reason)
-                append_notify_entry(reminder_ledger_path(), dead)
-                dead_letter_notice(dead, dead["reason"])
-                _dead_pending_summary(item, dead["reason"])
-                results.append({"taskId": task_id, "state": "dead", "key": key,
-                                "attempts": attempts, "error": reason})
-            else:
-                results.append({"taskId": task_id, "state": "pending",
-                                "key": key, "attempts": attempts, "error": reason})
+            results.append({"taskId": task_id, "state": "pending", "error": reason})
             continue
         # One terminal line per reminder key: the pinned pending-summary entry is
         # the durable "still open" marker, so the ledger does not need a
@@ -3401,13 +3489,12 @@ def remind_unreported(items, commander_session_id, warnings=None, state=None):
         # duplicate write to the operator and is only meaningful on failure).
         append_notify_entry(reminder_ledger_path(), dict(base, state="sent", at=iso_now(),
                                                         text=reminder_text(item)))
-        results.append({"taskId": task_id, "state": "sent", "messageId": message_id,
-                        "attempts": attempts})
+        results.append({"taskId": task_id, "state": "sent", "messageId": message_id})
     return results
 
 
 def patrol_once(minutes=None, notify=True, task_filter=None, now=None,
-                threshold_minutes=None):
+                threshold_minutes=None, dry_run=False):
     """One proactive pass: detect blocks, notify the commander, remind unreported."""
     try:
         state = _decode_state(_read_state_bytes())
@@ -3439,7 +3526,7 @@ def patrol_once(minutes=None, notify=True, task_filter=None, now=None,
     try:
         silence = lifecycle().patrol_silence(
             sys.modules[__name__], state, notify=notify, now=now, minutes=None,
-            task_filter=task_filter, persist=notify)
+            record=not dry_run)
     except (FleetdError, OSError) as error:
         silence["warnings"].append("silence net failed: %s" % error)
     return {
@@ -3496,6 +3583,7 @@ def command_patrol(args):
             minutes=getattr(args, "minutes", None),
             notify=not (getattr(args, "no_notify", False) or dry_run),
             task_filter={normalize_task_id(value) for value in getattr(args, "task", None) or []},
+            dry_run=dry_run,
         )
     except FleetdError as error:
         print("patrol: %s" % error, file=sys.stderr)
@@ -3727,7 +3815,33 @@ def command_report(args):
 #     proves the card still holds what `report` wrote), so restore re-anchors
 #     that entry in the same step; archive only mirrors `archivedAt` into it.
 # Cards written by the chat parser have no authority entry and need none.
+#
+# T228 gate: `archive` is the human "this is done, fold it" action, so it now
+# requires proof that the user saw the result and said OK. `fleetd confirm`
+# stamps `userConfirmedAt`; `archive --user-confirmed` does both in one write.
+# Without that stamp `archive` exits 1 and the card stays passed/verifying.
+# `--force --reason "..."` is the only bypass; every use is appended to
+# `archive-overrides.jsonl` so the exception is auditable. `--restore` is not
+# gated (it is the recovery path, and refusing it would trap the card).
 # ---------------------------------------------------------------------------
+
+ARCHIVE_OVERRIDES_FILE = "archive-overrides.jsonl"
+MAX_ARCHIVE_REASON = 500
+
+
+def archive_overrides_path():
+    """Append-only audit ledger for `archive --force` exceptions."""
+    return os.path.join(HOME, ARCHIVE_OVERRIDES_FILE)
+
+
+class ArchiveConfirmationError(ReportError):
+    """Archive refused: the card has no userConfirmedAt (T228)."""
+
+
+def _user_confirmed_at(task):
+    stamp = task.get("userConfirmedAt") if isinstance(task, dict) else None
+    return stamp if isinstance(stamp, str) and stamp.strip() != "" else ""
+
 
 def _sync_archive_authority(task, tasks, anchor_iso, restore, warnings):
     """Keep report-authority.json consistent with an archive/restore write.
@@ -3779,14 +3893,27 @@ def _sync_archive_authority(task, tasks, anchor_iso, restore, warnings):
         warnings.append("report-authority.json not updated: %s" % error)
 
 
-def archive_task(task_id, restore=False, now_iso=None, lock_timeout=None):
+def archive_task(task_id, restore=False, now_iso=None, lock_timeout=None,
+                 user_confirmed=False, force=False, reason=None):
     """Set/clear `archivedAt` on one card under `state.lock`; never deletes it.
+
+    T228 gate: an unarchived card is only folded when it carries
+    `userConfirmedAt` (set by `fleetd confirm` or `archive --user-confirmed`).
+    Refusal raises ArchiveConfirmationError before any write, so the card keeps
+    its passed/verifying state. `force` requires a non-empty `reason` and
+    appends one audit line to `archive-overrides.jsonl`; `restore` is ungated.
 
     Returns a result dict, including `changed` so an idempotent repeat is
     observable. Unknown task ids raise ReportError (operator error), matching
     the `report` command's exit-code split.
     """
     task_id = normalize_task_id(task_id)
+    reason = " ".join(str(reason or "").split())
+    if force and not reason:
+        raise ReportError('archive --force requires --reason "..." so the exception is auditable')
+    if len(reason) > MAX_ARCHIVE_REASON:
+        raise ReportError("--reason is too long (%d chars; max %d)"
+                          % (len(reason), MAX_ARCHIVE_REASON))
     timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
     with file_lock(state_lock_path(), timeout=timeout):
         for attempt in range(1, REPORT_WRITE_ATTEMPTS + 1):
@@ -3804,22 +3931,48 @@ def archive_task(task_id, restore=False, now_iso=None, lock_timeout=None):
             warnings = []
             current = target.get("archivedAt")
             archived_now = isinstance(current, str) and current != ""
+            confirmed_now = _user_confirmed_at(target)
+            forced = False
             if restore:
                 changed = archived_now
                 if changed:
                     target.pop("archivedAt", None)
+                    # A restored card starts a new acceptance cycle; the old
+                    # user confirmation must not authorize a later archive.
+                    for confirmed_key in ("userConfirmedAt", "userConfirmedSource", "userConfirmedNote"):
+                        target.pop(confirmed_key, None)
                     # Grace window: the 24h sweep must not refold the card at once.
                     target["updatedAt"] = now_iso
             else:
+                if not archived_now and not confirmed_now and not user_confirmed and not force:
+                    raise ArchiveConfirmationError(
+                        "task %s has no userConfirmedAt: report the content+evidence to the user, "
+                        "wait for an explicit OK, then run `fleetd confirm --task %s` "
+                        "(or `fleetd archive --task %s --user-confirmed`); archiving refused "
+                        '(use --force --reason "..." for an audited exception)'
+                        % (task_id, task_id, task_id))
                 changed = not archived_now
-                if changed:
+                if user_confirmed and not confirmed_now:
+                    # One-step path: the caller is recording the user's explicit OK
+                    # in the same write that folds the card.
+                    target["userConfirmedAt"] = now_iso
+                    target["userConfirmedSource"] = "archive --user-confirmed"
+                    changed = True
+                if not archived_now:
                     target["archivedAt"] = now_iso
+                    if force and not confirmed_now:
+                        forced = True
+                        target["archiveForcedAt"] = now_iso
+                        target["archiveForceReason"] = reason
             result = {
                 "ok": True,
                 "taskId": task_id,
                 "restored": bool(restore),
                 "changed": bool(changed),
                 "archivedAt": None if restore else target.get("archivedAt"),
+                "userConfirmedAt": target.get("userConfirmedAt"),
+                "forced": forced,
+                "overrideLog": None,
                 "task": target,
                 "stateFile": state_path(),
                 "warnings": warnings,
@@ -3832,6 +3985,77 @@ def archive_task(task_id, restore=False, now_iso=None, lock_timeout=None):
             state["updatedAt"] = now_iso
             if _write_state_atomic(state, guard_raw=raw_before):
                 _sync_archive_authority(target, tasks, now_iso, bool(restore), warnings)
+                if forced:
+                    audit_path = archive_overrides_path()
+                    try:
+                        _append_jsonl(audit_path, {
+                            "at": now_iso,
+                            "taskId": task_id,
+                            "status": target.get("status"),
+                            "title": target.get("title"),
+                            "reason": reason,
+                            "archivedAt": target.get("archivedAt"),
+                            "via": "fleetd archive --force",
+                        })
+                    except OSError as error:
+                        raise FleetdError(
+                            "state archived but the --force audit log failed: %s" % error)
+                    result["overrideLog"] = audit_path
+                return result
+        raise FleetdError("state.json kept changing; gave up after %d attempts"
+                          % REPORT_WRITE_ATTEMPTS)
+
+
+def confirm_task(task_id, note=None, now_iso=None, lock_timeout=None,
+                 source="fleetd confirm"):
+    """Stamp `userConfirmedAt` on one card: the explicit user OK `archive` requires.
+
+    Idempotent: repeating keeps the first timestamp; `note` (what the user
+    confirmed) is stored on the card and can be added later.
+    """
+    task_id = normalize_task_id(task_id)
+    if note is not None:
+        note = normalize_report_note(note).strip() or None
+    timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
+    with file_lock(state_lock_path(), timeout=timeout):
+        for attempt in range(1, REPORT_WRITE_ATTEMPTS + 1):
+            raw_before = _read_state_bytes()
+            state = _decode_state(raw_before)
+            tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+            target = None
+            for task in tasks:
+                if isinstance(task, dict) and str(task.get("id", "")).upper() == task_id:
+                    target = task
+                    break
+            if target is None:
+                raise ReportError("task %s not found in %s" % (task_id, state_path()))
+            now_iso = now_iso or iso_now()
+            confirmed_now = _user_confirmed_at(target)
+            changed = False
+            if not confirmed_now:
+                target["userConfirmedAt"] = now_iso
+                target["userConfirmedSource"] = source
+                changed = True
+            if note is not None and target.get("userConfirmedNote") != note:
+                target["userConfirmedNote"] = note
+                changed = True
+            result = {
+                "ok": True,
+                "taskId": task_id,
+                "changed": bool(changed),
+                "alreadyConfirmed": bool(confirmed_now),
+                "userConfirmedAt": target.get("userConfirmedAt"),
+                "userConfirmedNote": target.get("userConfirmedNote"),
+                "task": target,
+                "stateFile": state_path(),
+                "attempts": attempt,
+            }
+            if not changed:
+                return result
+            state["version"] = 2
+            state["tasks"] = tasks
+            state["updatedAt"] = now_iso
+            if _write_state_atomic(state, guard_raw=raw_before):
                 return result
         raise FleetdError("state.json kept changing; gave up after %d attempts"
                           % REPORT_WRITE_ATTEMPTS)
@@ -3844,21 +4068,73 @@ def archive_payload(result):
         "restored": result["restored"],
         "changed": result["changed"],
         "archivedAt": result["archivedAt"],
+        "userConfirmedAt": result["task"].get("userConfirmedAt"),
+        "forced": bool(result.get("forced")),
+        "overrideLog": result.get("overrideLog"),
         "after": result["task"],
         "stateFile": result["stateFile"],
         "warnings": result["warnings"],
     }
 
 
-def command_archive(args):
-    """Exit codes: 0 written/unchanged, 1 invalid input or unknown task, 3 state failure."""
+def confirm_payload(result):
+    return {
+        "ok": True,
+        "taskId": result["taskId"],
+        "changed": result["changed"],
+        "alreadyConfirmed": result["alreadyConfirmed"],
+        "userConfirmedAt": result["userConfirmedAt"],
+        "userConfirmedNote": result["userConfirmedNote"],
+        "after": result["task"],
+        "stateFile": result["stateFile"],
+    }
+
+
+def command_confirm(args):
+    """Exit codes: 0 confirmed/unchanged, 1 invalid input or unknown task, 3 state failure."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(errors="backslashreplace")
         except (AttributeError, ValueError):
             pass
     try:
-        result = archive_task(task_id=args.task, restore=bool(getattr(args, "restore", False)))
+        result = confirm_task(getattr(args, "task", ""), note=getattr(args, "note", None))
+    except ReportError as error:
+        print("confirm: %s" % error, file=sys.stderr)
+        return 1
+    except FleetdError as error:
+        print("confirm: error: %s" % error, file=sys.stderr)
+        return 3
+    except OSError as error:
+        print("confirm: state/lock error: %s" % error, file=sys.stderr)
+        return 3
+    if getattr(args, "json", False):
+        print(json.dumps(confirm_payload(result), ensure_ascii=True, indent=2))
+        return 0
+    if not result["changed"]:
+        print("unchanged %s (already user-confirmed at %s)"
+              % (result["taskId"], result["userConfirmedAt"]))
+        return 0
+    print("confirmed %s  userConfirmedAt=%s  state=%s"
+          % (result["taskId"], result["userConfirmedAt"], result["stateFile"]))
+    return 0
+
+
+def command_archive(args):
+    """Exit codes: 0 written/unchanged, 1 invalid input/unknown task/gate, 3 state failure."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    try:
+        result = archive_task(
+            task_id=args.task,
+            restore=bool(getattr(args, "restore", False)),
+            user_confirmed=bool(getattr(args, "user_confirmed", False)),
+            force=bool(getattr(args, "force", False)),
+            reason=getattr(args, "reason", None),
+        )
     except ReportError as error:
         print("archive: %s" % error, file=sys.stderr)
         return 1
@@ -3880,8 +4156,12 @@ def command_archive(args):
     if result["restored"]:
         print("restored %s  state=%s" % (result["taskId"], result["stateFile"]))
     else:
-        print("archived %s  archivedAt=%s  state=%s"
-              % (result["taskId"], result["archivedAt"], result["stateFile"]))
+        print("archived %s  archivedAt=%s  userConfirmedAt=%s  state=%s"
+              % (result["taskId"], result["archivedAt"],
+                 result["userConfirmedAt"] or "-", result["stateFile"]))
+        if result.get("forced"):
+            print("warn: archived with --force (audit: %s)" % result.get("overrideLog"),
+                  file=sys.stderr)
     return 0
 
 
@@ -3890,9 +4170,10 @@ def command_archive(args):
 #
 # Rules live in `fleet_lifecycle` (shared with the watch loop and patrol):
 #   * passed + older than --archive-hours (24h)        -> archive (kept, queryable)
-#   * any card without `next_action`                   -> sidebar 「待补充下一步」
-# Stuck-worker detection is intentionally NOT here: `sweep` / `patrol` own the
-# `turn/end` + silence rules. Dry-run is the default; `--apply` writes state.json.
+# `gc` intentionally has ONE rule. `--stale-minutes` / `--paused-hours` /
+# `--archive-paused` were never wired and are not accepted by the CLI;
+# stale/paused hints live in `fleetd overview` / `fleetd inbox`, not here.
+# Dry-run is the default; only `--apply` writes state.json (under state.lock).
 # ---------------------------------------------------------------------------
 
 def command_gc(args):
@@ -4314,6 +4595,13 @@ def apply_sweep_marks(candidates, note=SWEEP_NOTE, lock_timeout=None):
                 return {"applied": [], "unchanged": unchanged, "warnings": warnings}
             state["updatedAt"] = now_iso
             if _write_state_atomic(state, guard_raw=raw_before):
+                # Sweep rewrote updatedAt; re-anchor report-authority so the
+                # reportedAt == updatedAt proof still covers this card.
+                for item in applied:
+                    for task in tasks:
+                        if str(task.get("id", "")).upper() == item["taskId"]:
+                            _sync_archive_authority(task, tasks, now_iso, True, warnings)
+                            break
                 return {"applied": applied, "unchanged": unchanged, "warnings": warnings}
             warnings.append("state.json changed during the sweep; retried")
     raise FleetdError("state.json kept changing; gave up after %d attempts" % REPORT_WRITE_ATTEMPTS)
@@ -4365,7 +4653,7 @@ def command_sweep(args):
         except FleetdError as error:
             print("sweep --apply: %s" % error, file=sys.stderr)
             return 1
-    # Silent-worker net: the worker ended a turn and did not report. The
+    # Silent-worker net (T180): the worker ended a turn and did not report. The
     # same pass runs inside patrol, so the watch loop enforces it too.
     silence = {"strikes": lifecycle().sweep_strikes(getattr(args, "strikes", None)),
                "observed": [], "waiting": [], "nudged": [], "skipped": [], "warnings": []}
@@ -4652,7 +4940,7 @@ def _watch_loop(args, started_epoch, since_date):
                     try:
                         gc_result = lifecycle().gc_cycle(sys.modules[__name__], apply=True)
                         last_gc = time.monotonic()
-                        # Converged rule set: gc only archives passed cards; the
+                        # Converged T180 rule set: gc only archives passed cards; the
                         # payload is {"plan", "window", "result": {"archived", ...}}.
                         archived = gc_result["result"]["archived"]
                         if archived:
@@ -4671,13 +4959,423 @@ def _watch_loop(args, started_epoch, since_date):
 
 
 # ---------------------------------------------------------------------------
-# 工作区总览 / 接班简报 / 现在该做的三件事（收敛版）
+# 用户要求台账 + 自动审计（T217）
+#
+# 用户提的每条 Fleet 要求都必须在文件里有一行，而不是对话里的一句承诺：
+#   fleetd req add --quote "用户原话" --requirement "可验收的一句话" --card Txxx
+#   fleetd req list [--pending] / fleetd req confirm --id R01
+#   fleetd req landed --id R01 --evidence <path> / fleetd req audit
+#
+# 落盘：state\requirements.json（与 state.json 同目录，独立文件，不动卡片表）。
+# 写入：requirements.lock 串行化 + tmp/fsync/os.replace 原子替换 + guard 重试；
+# 与 state.json 的 state.lock 互不嵌套，所以 report 与 req 可以同时跑。
+# 兼容：文件里出现未知字段/字符串型 evidence 也能读（归一化后再写回）。
+#
+# 审计三类，供 brief/overview/watch 共用同一份判定：
+#   * pending          —— 未落地（含 blocked，另行计数）
+#   * landedUnconfirmed—— 已落地但用户没确认（confirmedByUser 为假）
+#   * noEvidence       —— 标了已落地却没有任何 evidence 路径
+# brief 末尾「待你确认」段、overview 末尾一行、watch 常驻只在签名变化时推一次。
+# ---------------------------------------------------------------------------
+
+REQUIREMENTS_FILE = "requirements.json"
+REQUIREMENTS_VERSION = 1
+REQ_STATUSES = ("pending", "landed", "blocked")
+REQ_STATUS_LABELS = {"pending": "待落地", "landed": "已落地", "blocked": "受阻"}
+# 中英文都收：台账是人手敲的，不因为写法不同就丢条目。
+REQ_STATUS_ALIASES = {
+    "pending": "pending", "待落地": "pending", "未落地": "pending", "待办": "pending",
+    "todo": "pending", "open": "pending",
+    "landed": "landed", "已落地": "landed", "落地": "landed", "完成": "landed",
+    "done": "landed", "shipped": "landed",
+    "blocked": "blocked", "受阻": "blocked", "阻塞": "blocked", "卡住": "blocked",
+}
+REQ_QUOTE_LIMIT = 500
+REQ_TEXT_LIMIT = 800
+REQ_EVIDENCE_LIMIT = 20
+REQ_WRITE_ATTEMPTS = 5
+REQ_LOCK_TIMEOUT = 10.0
+REQUIREMENTS_AUDIT_LEDGER_FILE = "requirements-audit.json"
+
+
+class RequirementError(Exception):
+    """Invalid requirement input, or a ledger that cannot be read/written."""
+
+
+def requirements_path():
+    """`state\\requirements.json`（FLEET_REQUIREMENTS_FILE 可覆盖，测试用）。"""
+    override = os.environ.get("FLEET_REQUIREMENTS_FILE")
+    if isinstance(override, str) and override.strip() != "":
+        return os.path.abspath(override.strip())
+    return os.path.join(HOME, REQUIREMENTS_FILE)
+
+
+def requirements_lock_path():
+    return requirements_path() + ".lock"
+
+
+def empty_requirements():
+    return {"version": REQUIREMENTS_VERSION, "updatedAt": iso_now(), "requirements": []}
+
+
+def _read_requirements_bytes():
+    try:
+        with open(requirements_path(), "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _requirement_text(value, limit, field):
+    text = " ".join(str(value or "").split())
+    if text == "":
+        raise RequirementError("%s 不能为空" % field)
+    if len(text) > limit:
+        raise RequirementError("%s 超过 %d 字上限（当前 %d）" % (field, limit, len(text)))
+    return text
+
+
+def normalize_requirement_id(value):
+    """`R1` / `r01` / `1` 一律归一成 `R01`；不合法直接报错，不猜。"""
+    text = str(value or "").strip().upper()
+    match = re.match(r"^R?0*(\d+)$", text)
+    if not match:
+        raise RequirementError("要求 id 形如 R01，收到 %r" % (value,))
+    return "R%02d" % int(match.group(1))
+
+
+def normalize_requirement_status(value):
+    key = " ".join(str(value or "").split()).lower()
+    if key in ("", "none"):
+        return "pending"
+    status = REQ_STATUS_ALIASES.get(key)
+    if status is None:
+        raise RequirementError("未知要求状态 %r（只收 %s）" % (value, "/".join(REQ_STATUSES)))
+    return status
+
+
+def _requirement_evidence(value):
+    """evidence 允许 [{path,recordedAt}] 或 ["path"]，统一成对象列表。"""
+    items = []
+    if isinstance(value, list):
+        for entry in value:
+            if isinstance(entry, dict):
+                path = str(entry.get("path") or "").strip()
+                if path:
+                    items.append({"path": path,
+                                  "recordedAt": str(entry.get("recordedAt") or "")})
+            elif isinstance(entry, str) and entry.strip() != "":
+                items.append({"path": entry.strip(), "recordedAt": ""})
+    return items[:REQ_EVIDENCE_LIMIT]
+
+
+def _requirement_sort_key(entry):
+    match = re.match(r"^R(\d+)$", str(entry.get("id") or ""))
+    return (0, int(match.group(1))) if match else (1, str(entry.get("id") or ""))
+
+
+def decode_requirements(raw):
+    """Tolerant read: unknown fields survive, malformed rows are dropped."""
+    if raw is None or raw.strip() == b"":
+        return empty_requirements()
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
+        raise RequirementError("requirements.json 不是合法 JSON：%s" % error)
+    if not isinstance(doc, dict):
+        raise RequirementError("requirements.json 顶层必须是对象")
+    items = doc.get("requirements")
+    if items is None:
+        items = []
+    if not isinstance(items, list):
+        raise RequirementError("requirements.json 的 requirements 必须是列表")
+    cleaned = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            req_id = normalize_requirement_id(item.get("id"))
+        except RequirementError:
+            req_id = str(item.get("id") or "").strip().upper()
+        if req_id == "" or req_id in seen:
+            continue
+        seen.add(req_id)
+        entry = dict(item)
+        entry["id"] = req_id
+        entry["sourceQuote"] = str(entry.get("sourceQuote") or "")
+        entry["requirement"] = str(entry.get("requirement") or "")
+        status = " ".join(str(entry.get("status") or "").split()).lower()
+        # 手写文件里的「已落地/阻塞」也认；未知状态退回 pending（不丢条目）。
+        entry["status"] = REQ_STATUS_ALIASES.get(status, "pending")
+        entry["cardId"] = str(entry.get("cardId") or "")
+        entry["confirmedByUser"] = bool(entry.get("confirmedByUser"))
+        entry["evidence"] = _requirement_evidence(entry.get("evidence"))
+        entry["createdAt"] = str(entry.get("createdAt") or "")
+        entry["updatedAt"] = str(entry.get("updatedAt") or entry["createdAt"])
+        cleaned.append(entry)
+    cleaned.sort(key=_requirement_sort_key)
+    doc["version"] = REQUIREMENTS_VERSION
+    doc["requirements"] = cleaned
+    doc.setdefault("updatedAt", iso_now())
+    return doc
+
+
+def _write_requirements_atomic(doc, guard_raw=None):
+    """tmp + fsync + replace; when guard_raw moved, abandon the write (retry)."""
+    path = requirements_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp-fleetd-%d" % os.getpid()
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(doc, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if guard_raw is not None and _read_requirements_bytes() != guard_raw:
+            os.unlink(tmp)
+            return False
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _mutate_requirements(mutator, lock_timeout=None):
+    """Read-modify-write under `requirements.lock`; returns whatever mutator returns."""
+    timeout = REQ_LOCK_TIMEOUT if lock_timeout is None else max(0.05, float(lock_timeout))
+    with file_lock(requirements_lock_path(), timeout=timeout):
+        for _attempt in range(1, REQ_WRITE_ATTEMPTS + 1):
+            raw = _read_requirements_bytes()
+            doc = decode_requirements(raw)
+            result = mutator(doc)
+            doc["updatedAt"] = iso_now()
+            doc["requirements"].sort(key=_requirement_sort_key)
+            try:
+                written = _write_requirements_atomic(doc, guard_raw=raw)
+            except OSError as error:
+                raise RequirementError("无法写入 %s：%s" % (requirements_path(), error))
+            if written:
+                return result
+        raise RequirementError("requirements.json 一直在变，放弃重试（%d 次）" % REQ_WRITE_ATTEMPTS)
+
+
+def _find_requirement(doc, req_id):
+    for entry in doc.get("requirements") or []:
+        if str(entry.get("id")) == req_id:
+            return entry
+    raise RequirementError("没有这条要求：%s（先跑 fleetd req list）" % req_id)
+
+
+def next_requirement_id(taken):
+    highest = 0
+    for value in taken:
+        match = re.match(r"^R(\d+)$", str(value or ""))
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return "R%02d" % (highest + 1)
+
+
+def add_requirement(quote, requirement, card=None, status="pending", evidence=None,
+                    now_iso=None):
+    """Append one requirement row; identical requirement text is refused (not duplicated)."""
+    quote_text = _requirement_text(quote, REQ_QUOTE_LIMIT, "--quote")
+    requirement_text = _requirement_text(requirement, REQ_TEXT_LIMIT, "--requirement")
+    status_value = normalize_requirement_status(status)
+    card_id = ""
+    if card is not None and str(card).strip() != "":
+        try:
+            card_id = normalize_task_id(str(card).strip())
+        except ReportError as error:
+            raise RequirementError("--card 必须是 Txxx：%s" % error)
+    paths = [str(item).strip() for item in (evidence or []) if str(item).strip() != ""]
+    if status_value == "landed" and not paths:
+        raise RequirementError("req add --status landed 必须带 --evidence <path>：没有证据就不算落地")
+    stamp = now_iso or iso_now()
+
+    def mutate(doc):
+        for entry in doc.get("requirements") or []:
+            if " ".join(str(entry.get("requirement") or "").split()) == requirement_text:
+                raise RequirementError("这条要求已登记为 %s（不重复建条目）" % entry.get("id"))
+        entry = {
+            "id": next_requirement_id({item.get("id") for item in doc.get("requirements") or []}),
+            "sourceQuote": quote_text,
+            "requirement": requirement_text,
+            "status": status_value,
+            "cardId": card_id,
+            "evidence": [],
+            "confirmedByUser": False,
+            "createdAt": stamp,
+            "updatedAt": stamp,
+        }
+        if status_value == "landed":
+            entry["landedAt"] = stamp
+        for path in paths:
+            entry["evidence"].append({"path": path, "recordedAt": stamp})
+        doc.setdefault("requirements", []).append(entry)
+        return entry
+
+    return _mutate_requirements(mutate)
+
+
+def confirm_requirement(req_id, now_iso=None):
+    """用户确认制：只有用户点头（或被明确转述的确认）才能把 confirmedByUser 置真。"""
+    target = normalize_requirement_id(req_id)
+
+    def mutate(doc):
+        entry = _find_requirement(doc, target)
+        stamp = now_iso or iso_now()
+        if not entry.get("confirmedByUser"):
+            entry["confirmedByUser"] = True
+            entry["confirmedAt"] = stamp
+            entry["updatedAt"] = stamp
+        return entry
+
+    return _mutate_requirements(mutate)
+
+
+def land_requirement(req_id, evidence, now_iso=None):
+    """Mark landed; at least one evidence path is mandatory (无证据不算落地)."""
+    target = normalize_requirement_id(req_id)
+    paths = [str(item).strip() for item in (evidence or []) if str(item).strip() != ""]
+    if not paths:
+        raise RequirementError("landed 必须带 --evidence <path>：没有证据就不算落地")
+    if len(paths) > REQ_EVIDENCE_LIMIT:
+        raise RequirementError("--evidence 最多 %d 条" % REQ_EVIDENCE_LIMIT)
+
+    def mutate(doc):
+        entry = _find_requirement(doc, target)
+        stamp = now_iso or iso_now()
+        existing = {str(item.get("path")) for item in entry.get("evidence") or []}
+        for path in paths:
+            if path in existing:
+                continue
+            entry.setdefault("evidence", []).append({"path": path, "recordedAt": stamp})
+            existing.add(path)
+        entry["evidence"] = (entry.get("evidence") or [])[:REQ_EVIDENCE_LIMIT]
+        entry["status"] = "landed"
+        entry["landedAt"] = entry.get("landedAt") or stamp
+        entry["updatedAt"] = stamp
+        return entry
+
+    return _mutate_requirements(mutate)
+
+
+def set_requirement_status(req_id, status, now_iso=None):
+    target = normalize_requirement_id(req_id)
+    status_value = normalize_requirement_status(status)
+
+    def mutate(doc):
+        entry = _find_requirement(doc, target)
+        stamp = now_iso or iso_now()
+        if status_value == "landed" and not (entry.get("evidence") or []):
+            raise RequirementError("req status --status landed 需要已有 --evidence：没有证据就不算落地")
+        entry["status"] = status_value
+        if status_value == "landed":
+            entry["landedAt"] = entry.get("landedAt") or stamp
+        entry["updatedAt"] = stamp
+        return entry
+
+    return _mutate_requirements(mutate)
+
+
+def requirements_audit(doc):
+    """三张清单 + 计数；brief/overview/watch 都只读这一份判定。"""
+    items = [item for item in (doc.get("requirements") or []) if isinstance(item, dict)]
+    pending = [item for item in items if item.get("status") == "pending"]
+    blocked = [item for item in items if item.get("status") == "blocked"]
+    landed = [item for item in items if item.get("status") == "landed"]
+    unconfirmed = [item for item in landed if not item.get("confirmedByUser")]
+    confirmed = [item for item in landed if item.get("confirmedByUser")]
+    no_evidence = [item for item in landed if not item.get("evidence")]
+    return {
+        "total": len(items),
+        "pending": pending,
+        "blocked": blocked,
+        "landed": landed,
+        "landedUnconfirmed": unconfirmed,
+        "confirmed": confirmed,
+        "noEvidence": no_evidence,
+        "counts": {
+            "total": len(items),
+            "pending": len(pending),
+            "blocked": len(blocked),
+            "landed": len(landed),
+            "landedUnconfirmed": len(unconfirmed),
+            "confirmed": len(confirmed),
+            "noEvidence": len(no_evidence),
+        },
+        "updatedAt": doc.get("updatedAt"),
+        "file": requirements_path(),
+    }
+
+
+def load_requirements_audit():
+    """Best-effort: a broken/missing ledger never breaks brief/overview/watch."""
+    try:
+        return requirements_audit(decode_requirements(_read_requirements_bytes()))
+    except (RequirementError, OSError) as error:
+        audit = requirements_audit(empty_requirements())
+        audit["error"] = str(error)
+        return audit
+
+
+def requirement_label(entry, limit=14):
+    return "%s %s" % (entry.get("id"), _short(entry.get("requirement"), limit))
+
+
+def requirements_audit_line(audit, limit=3):
+    """一行「待你确认」摘要；全都确认且无未落地项时返回空串（不刷屏）。"""
+    asks = audit.get("landedUnconfirmed") or []
+    pending = audit.get("pending") or []
+    blocked = audit.get("blocked") or []
+    no_evidence = audit.get("noEvidence") or []
+    if not (asks or pending or blocked or no_evidence):
+        return ""
+    parts = []
+    if asks:
+        parts.append("已落地待确认 %d（%s）" % (
+            len(asks), "、".join(requirement_label(item, 12) for item in asks[:limit])))
+    if pending:
+        parts.append("未落地 %d（%s）" % (
+            len(pending), "、".join(requirement_label(item, 12) for item in pending[:limit])))
+    if blocked:
+        parts.append("受阻 %d" % len(blocked))
+    if no_evidence:
+        parts.append("无证据 %d" % len(no_evidence))
+    return "；".join(parts)
+
+
+def requirements_audit_signature(audit):
+    """变化才提示：只比 id 集合，不比文本（改措辞不该刷屏）。"""
+    return json.dumps({
+        "landedUnconfirmed": [str(item.get("id")) for item in audit.get("landedUnconfirmed") or []],
+        "pending": [str(item.get("id")) for item in audit.get("pending") or []],
+        "blocked": [str(item.get("id")) for item in audit.get("blocked") or []],
+        "noEvidence": [str(item.get("id")) for item in audit.get("noEvidence") or []],
+    }, sort_keys=True)
+
+
+def requirements_audit_notice(audit):
+    """watch 推送正文：一眼能看懂 + 给下一条命令。"""
+    line = requirements_audit_line(audit, limit=4)
+    if not line:
+        return ""
+    return ("【要求台账】待你确认：%s。回一句确认，或 `fleetd req confirm --id Rxx`；"
+            "明细 `fleetd req audit`。" % line)
+
+
+# ---------------------------------------------------------------------------
+# 工作区总览 / 接班简报 / 现在该做的三件事（T181 收敛版）
 #
 # 真实痛点不是「卡片状态机」，而是：同时开多个工作区长期干活，却要来回切会话、
 # 切大脑。所以这里只做两件事——「工作区总览」和「接班」：
 #   * overview  每工作区一行：正在做什么 / 是否需要你 / 下一步；末尾「跨工作区
 #               待办」≤5 条。全文 ≤800 字；--json 机读；--write 覆盖 state\overview.md。
-#   * brief     ≤1200 字接班简报，新会话 30 秒接上
+#   * brief     ≤2000 字接班简报，新会话 30 秒接上（T217 起含「待你确认」段）
 #               （当前目标 / 各工作区状态 / 待决策 / 硬规矩）。
 #   * next      极简：只列 3 条「现在就该问用户 / 就该派」，不排队、不做依赖图。
 #
@@ -4688,7 +5386,7 @@ def _watch_loop(args, started_epoch, since_date):
 # ---------------------------------------------------------------------------
 
 OVERVIEW_TEXT_BUDGET = 800
-BRIEF_TEXT_BUDGET = 1200
+BRIEF_TEXT_BUDGET = 2000
 NEXT_LIMIT = 3
 OVERVIEW_TODO_LIMIT = 5
 OVERVIEW_FILE = "overview.md"
@@ -4719,10 +5417,34 @@ EVENT_LABELS = {
 }
 # 硬规矩（与仓库级规则一致；改这里要同步 docs/orchestrator-protocol.md §11）。
 BRIEF_HARD_RULES = (
-    "派发任务书写清【任务】【工作区】【验收标准】；worker 只在该工作区目录内改动。",
-    "推送前先跑项目自己的测试/评审；没有证据就写「未验证」，不得声称已评审。",
-    "部署/发布由总监工决定；worker 不自行触发部署或发布。",
-    "收尾写卡：每轮结束用 `fleetd report` 写状态与证据，交班靠文件不靠上下文。",
+    "评审命令按仓库：在对应 MR 的评论下用 /code-review-by-mr 发起评审；"
+    "项目/仓库路径写错就是白等。",
+    "推送前必须本地 review：python <review-dir>/review.py --repo <仓库根> --base auto "
+    "--prelint --gates --gates-enforce --json（fleetd review 默认已带 --gates/--gates-enforce，"
+    "与 CI 同门禁；仅预览可用 --no-gates，结果不能代表 CI 放行）；只有 exit 0 才能推，"
+    "exit 2 改完重跑，exit 1/3 = 未验证（不得声称已评审）。",
+    "部署只由总监工点：流水线 manual job（deploy-test-k8s / deploy-beta / 生产发布）只有总监工点，"
+    "worker 一律不点。",
+    "收尾写卡：每轮结束 fleetd report 写状态/证据，交班靠文件不靠上下文。",
+    "任何任务/产出归档前必须先汇报（内容+证据），只有用户明确确认后才能 `fleetd archive`"
+    "（先 `fleetd confirm --task Txx`）；未经确认只能保持 passed/verifying 状态"
+    "（例外 `--force --reason` 审计）。",
+    "提交规范：按逻辑分批（架构/测试/seed/文档分开），一个修复一个 commit；一轮修复只追加，"
+    "不改写历史/不 amend/不强推（首次改写历史需用户/总监工确认）；commit 信息带 (#issue)。",
+    "推送/合并：推送前跑定向单测 + 函数覆盖率/分支覆盖率 ≥80%（能跑就跑 es9/doris 集成）；"
+    "合并按仓库要求（不 squash、不删源分支，若有）。",
+    "用户新要求先落台账再干活：凡是用户提的 Fleet 要求，先 `fleetd req add --quote \"原话\" "
+    "--requirement \"可验收的一句话\" --card Txxx` 建条目，再开卡派活；只口头答应不建条目 "
+    "= 这条要求会丢（`fleetd req audit` 每周至少看一次）。",
+    "新任务一律新开子任务（`fleetd spawn`），不抽走正在跑的 worker；只有同一任务纠偏才用 "
+    "`fleetd interject`（同卡同 turn 改方向），别把新活塞进在跑的回合里。",
+    "每轮汇报末尾固定「待你确认」段：列要求台账里已落地但未经用户确认、以及未落地的条目"
+    "（`fleetd req audit` 或 brief ⑦），没有就写「无」；用户确认后立刻 `fleetd req confirm --id Rxx`。",
+    "seed 口径：证书类测试复用现有 fixture——`local-dev/seed/assets/assets.jsonl` 只改现有行的列，"
+    "不新增行；`manifest.json` 不改；需要新场景用运行期注入 + teardown（除用户明确批准）。",
+    "推送后立即在 MR 评论 /code-review-by-mr 触发 AICR，不等流水线；AICR 期间继续盯流水线，"
+    "两边结果都报（别等流水线到 success/manual 才触发，太慢）。触发后分支冻结，"
+    "只有 AICR 返回阻塞才改，改完只推一次并立刻重评；本地 review exit 0 不等于 AICR 通过。",
 )
 
 
@@ -4850,7 +5572,7 @@ def workspace_registry_path():
 
 
 def load_workspace_registry():
-    """工作区登记表：{path 归一化 -> {name, path, mrs, ...}} + 列表。"""
+    """T179 维护的工作区登记表：{path 归一化 -> {name, path, mrs, ...}} + 列表。"""
     path = workspace_registry_path()
     by_path, rows = {}, []
     try:
@@ -4895,7 +5617,7 @@ def _split_workspace_dir(name):
 def decode_workspace_dir(name):
     """会话目录名 -> 工作区路径（尽力还原：用 isdir 验证哪种切分真实存在）。
 
-    还原不出来就退回目录名本身（`--demo-drill--` -> `demo-drill`），只当分组标签用。
+    还原不出来就退回目录名本身（`--t139-drill--` -> `t139-drill`），只当分组标签用。
     """
     parsed = _split_workspace_dir(name)
     if parsed is None:
@@ -5263,7 +5985,7 @@ def load_mr_facts():
 
 
 def match_mr_fact(task, facts):
-    """卡 -> 外部 MR 事实：备注里出现 `!<iid>`，或标题/备注里的 `#<issue>` 命中 MR 标题。"""
+    """卡 -> 外部 MR 事实：备注里出现 `!1222`，或标题/备注里的 `#3975` 命中 MR 标题。"""
     if not facts:
         return None
     text = "%s\n%s" % (task.get("title") or "", task.get("note") or "")
@@ -5280,7 +6002,7 @@ def match_mr_fact(task, facts):
 
 
 def mr_fact_text(fact, with_pipeline=False):
-    """`!12 打回 阻塞1`（pipeline 默认不显示，避免占版面；--json 里有）。"""
+    """`!554 打回 阻塞1`（pipeline 默认不显示，避免占版面；--json 里有）。"""
     if not fact:
         return ""
     iid = fact.get("iid")
@@ -5314,6 +6036,23 @@ ACTION_INFLIGHT = "inflight"
 ACTION_ZOMBIE = "zombie"
 ACTION_DONE = "done"
 ACTION_ORDER = (ACTION_ASK_USER, ACTION_DISPATCH, ACTION_WAIT_ENV, ACTION_INFLIGHT)
+
+
+def pending_card_confirmations(tasks, limit=8):
+    """Cards delivered (passed/verifying) without the user's explicit OK."""
+    rows = []
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        if isinstance(task.get("archivedAt"), str) and task["archivedAt"] != "":
+            continue
+        if str(task.get("status") or "") not in ("passed", "verifying"):
+            continue
+        if isinstance(task.get("userConfirmedAt"), str) and task["userConfirmedAt"].strip() != "":
+            continue
+        rows.append({"taskId": str(task.get("id") or ""),
+                     "title": " ".join(str(task.get("title") or "").split())})
+    return rows[:max(0, int(limit))]
 
 
 def collect_workspace_view(state, now=None, session_index=None):
@@ -5363,6 +6102,10 @@ def collect_workspace_view(state, now=None, session_index=None):
         elif terminal:
             action = ACTION_DONE
         elif waiting_on == "user" or status == "needs_decision":
+            action = ACTION_ASK_USER
+        elif status == "blocked":
+            # Explicitly blocked cards need a human to unblock; do not classify
+            # them as "worker is running" (T212/T203 review).
             action = ACTION_ASK_USER
         elif status in ("queued", "dispatched", "rework"):
             action = ACTION_DISPATCH
@@ -5439,6 +6182,7 @@ def collect_workspace_view(state, now=None, session_index=None):
         "workspaces": workspaces,
         "todos": todos,
         "cards": cards,
+        "confirmations": pending_card_confirmations(tasks),
         "counts": counts,
         "mrFacts": facts,
         "mrMeta": mr_meta,
@@ -5456,7 +6200,7 @@ def build_workspace_row(name, path, active, zombies, now):
     # 「正在做什么」优先说最该被看到的那张：等你回话 > 等你派 > 等环境 > 在跑。
     ordered = [card for action in ACTION_ORDER for card in by_action[action]]
     top = ordered[0] if ordered else max(active, key=lambda card: card.get("updatedMs") or 0)
-    # 不在这里贴 MR 结论：卡片可能属于别的工作区（备注里可能提到别的 !iid），
+    # 不在这里贴 MR 结论：卡片可能属于别的工作区（如 fleetcord 卡备注里提到 !1222），
     # 贴上去会误导；打回/流水线事实只用于分类与「为什么能派」。
     doing = _short(top["title"], 30)
     if len(active) > 1:
@@ -5599,6 +6343,10 @@ def _overview_lines(view, doing_limit=34, why_limit=32, next_limit=30, todo_limi
     for index, todo in enumerate(todos, start=1):
         lines.append("  %d. %s [%s] %s" % (index, todo["taskId"], _short(todo["workspace"], 10),
                                            _short(todo["text"], 46)))
+    # T217：要求台账的「待你确认」只占一行，没东西可确认就完全不出现（不刷屏）。
+    audit_line = requirements_audit_line(load_requirements_audit(), limit=2)
+    if audit_line:
+        lines.append("待你确认（要求台账）：%s" % audit_line)
     return lines
 
 
@@ -5620,6 +6368,26 @@ def render_overview(view):
     return text[:max(0, OVERVIEW_TEXT_BUDGET - len(suffix))].rstrip() + suffix
 
 
+def _requirements_payload():
+    """机读：只给审计需要的字段，别把整段原话塞进 overview JSON。"""
+    audit = load_requirements_audit()
+    payload = {
+        "file": audit.get("file"),
+        "counts": audit.get("counts"),
+        "pending": [{"id": item.get("id"), "cardId": item.get("cardId"),
+                     "requirement": item.get("requirement")} for item in audit.get("pending") or []],
+        "landedUnconfirmed": [{"id": item.get("id"), "cardId": item.get("cardId"),
+                               "requirement": item.get("requirement"),
+                               "evidence": [e.get("path") for e in item.get("evidence") or []]}
+                              for item in audit.get("landedUnconfirmed") or []],
+        "noEvidence": [item.get("id") for item in audit.get("noEvidence") or []],
+        "line": requirements_audit_line(audit),
+    }
+    if audit.get("error"):
+        payload["error"] = audit["error"]
+    return payload
+
+
 def overview_payload(view):
     return {
         "ok": True,
@@ -5635,6 +6403,7 @@ def overview_payload(view):
             "next": row["next"],
         } for row in view["workspaces"]],
         "todos": view["todos"],
+        "requirements": _requirements_payload(),
         "freshnessWarning": freshness_warning(view),
         "mrFacts": [{"iid": fact.get("iid"), "project": fact.get("project"),
                      "verdict": fact.get("verdict"), "blocking": fact.get("blocking"),
@@ -5652,8 +6421,22 @@ def overview_payload(view):
     }
 
 
+def _confirm_section_line(view, req_limit=3, card_limit=3):
+    """「待你确认」段（T215 卡片 + T217 要求台账），没有就返回 "无"。"""
+    cards = [item for item in view.get("confirmations") or [] if isinstance(item, dict)]
+    parts = []
+    if cards:
+        parts.append("卡片 %d（%s）" % (
+            len(cards), "、".join("%s %s" % (item.get("taskId"), _short(item.get("title"), 10))
+                                 for item in cards[:card_limit])))
+    audit_line = requirements_audit_line(load_requirements_audit(), limit=req_limit)
+    if audit_line:
+        parts.append("要求台账：" + audit_line)
+    return "；".join(parts) or "无"
+
+
 def render_brief(view):
-    """≤1200 字接班简报：新会话 30 秒接上。"""
+    """≤2000 字接班简报：新会话 30 秒接上。"""
     counts = view["counts"]
     lines = ["【接班简报 · %s】你接手总监工。下面是文件快照，别靠上下文回忆。" %
              view["generatedAt"][:16].replace("T", " ")]
@@ -5686,6 +6469,7 @@ def render_brief(view):
     lines.append("⑤ 现在做：%s" % ("；".join("%s %s" % (row["kind"] == "ask_user" and "问" or "派",
                                                        row["taskId"]) for row in nxt) or "无"))
     lines.append("⑥ 之后每轮：overview 看局面 → next 取 3 件事 → 做完 report 写卡。")
+    lines.append("⑦ 待你确认：%s" % _confirm_section_line(view))
     text = "\n".join(lines)
     if len(text) > BRIEF_TEXT_BUDGET:
         # 降级：各工作区只留名字+是否要你，note 截短。
@@ -5706,6 +6490,7 @@ def render_brief(view):
             "%s %s" % ("问" if row["kind"] == "ask_user" else "派", row["taskId"])
             for row in view["todos"][:NEXT_LIMIT]) or "无"))
         lines.append("⑥ 之后每轮：overview → next 3 件 → 做完 report 写卡。")
+        lines.append("⑦ 待你确认：%s" % _confirm_section_line(view, req_limit=2, card_limit=2))
         text = "\n".join(lines)
     if len(text) > BRIEF_TEXT_BUDGET:
         suffix = "\n…（超预算，见 overview --json）"
@@ -5741,7 +6526,7 @@ def collect_next(view, limit=NEXT_LIMIT):
 
 def _command_situation_alias(args):
     """旧命令名兼容：situation 已收敛为 overview（不写 situation.md）。"""
-    print("situation 已收敛为 overview，本次按 overview 输出；"
+    print("situation 已收敛为 overview（T181 收敛版），本次按 overview 输出；"
           "请改用 `fleetd overview`。", file=sys.stderr)
     if getattr(args, "write", False):
         print("注：--write 现在落 state\\overview.md。", file=sys.stderr)
@@ -5829,6 +6614,206 @@ def command_brief(args):
 
 INBOX_STATE_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "inbox_state.json")
 DEPLOY_JOB_RE = re.compile(r"deploy|release|publish", re.I)
+
+
+# -- 用户要求台账 CLI（T217）-----------------------------------------------
+
+def _req_streams():
+    """GBK 控制台也不能让中文行把写盘成功变成失败（同 command_report）。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def requirement_line(entry):
+    flags = [REQ_STATUS_LABELS.get(entry.get("status"), str(entry.get("status") or "?"))]
+    if entry.get("status") == "landed":
+        flags.append("已确认" if entry.get("confirmedByUser") else "待用户确认")
+    tail = [str(entry.get("cardId"))] if entry.get("cardId") else []
+    evidence = entry.get("evidence") or []
+    tail.append("证据 %d" % len(evidence) if evidence else "无证据")
+    return "%s · %s · %s · %s" % (entry.get("id") or "-", "/".join(flags),
+                                  _short(entry.get("requirement"), 46), " · ".join(tail))
+
+
+def _requirement_payload(entry, **extra):
+    payload = {"ok": True, "requirement": entry, "file": requirements_path()}
+    payload.update(extra)
+    return payload
+
+
+def command_req_add(args):
+    """Exit: 0 written, 1 invalid input, 3 ledger/lock failure."""
+    _req_streams()
+    try:
+        entry = add_requirement(quote=getattr(args, "quote", ""),
+                                requirement=getattr(args, "requirement", ""),
+                                card=getattr(args, "card", None),
+                                status=getattr(args, "status", None) or "pending",
+                                evidence=getattr(args, "evidence", None) or [])
+    except RequirementError as error:
+        message = str(error)
+        code = 1 if not message.startswith(("无法写入", "requirements.json 一直在变")) else 3
+        print("req add: %s" % message, file=sys.stderr)
+        return code
+    except (FleetdError, OSError) as error:
+        print("req add: %s" % error, file=sys.stderr)
+        return 3
+    if getattr(args, "json", False):
+        print(json.dumps(_requirement_payload(entry), ensure_ascii=True, indent=2))
+        return 0
+    print("已登记 %s（%s）：%s" % (entry["id"], REQ_STATUS_LABELS[entry["status"]],
+                                  _short(entry["requirement"], 60)))
+    print("  还差：%s" % (
+        "用户确认（确认后 fleetd req confirm --id %s）" % entry["id"]
+        if entry["status"] == "landed" else
+        "落地证据（fleetd req landed --id %s --evidence <path>）" % entry["id"]))
+    return 0
+
+
+def command_req_list(args):
+    _req_streams()
+    try:
+        doc = decode_requirements(_read_requirements_bytes())
+    except (RequirementError, OSError) as error:
+        print("req list: %s" % error, file=sys.stderr)
+        return 1
+    items = doc.get("requirements") or []
+    if getattr(args, "pending", False):
+        items = [item for item in items if item.get("status") != "landed"]
+    elif getattr(args, "status", None):
+        try:
+            wanted = normalize_requirement_status(args.status)
+        except RequirementError as error:
+            print("req list: %s" % error, file=sys.stderr)
+            return 1
+        items = [item for item in items if item.get("status") == wanted]
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "count": len(items), "file": requirements_path(),
+                          "requirements": items}, ensure_ascii=True, indent=2))
+        return 0
+    if not items:
+        print("要求台账：0 条（%s）" % requirements_path())
+        return 0
+    print("要求台账（%d 条）· %s" % (len(items), requirements_path()))
+    for entry in items:
+        print("  " + requirement_line(entry))
+    return 0
+
+
+def command_req_confirm(args):
+    _req_streams()
+    try:
+        entry = confirm_requirement(getattr(args, "id", ""))
+    except RequirementError as error:
+        print("req confirm: %s" % error, file=sys.stderr)
+        return 1
+    except (FleetdError, OSError) as error:
+        print("req confirm: %s" % error, file=sys.stderr)
+        return 3
+    if getattr(args, "json", False):
+        print(json.dumps(_requirement_payload(entry), ensure_ascii=True, indent=2))
+        return 0
+    print("%s 已标记用户确认（%s）" % (entry["id"], _short(entry["requirement"], 50)))
+    return 0
+
+
+def command_req_landed(args):
+    _req_streams()
+    try:
+        entry = land_requirement(getattr(args, "id", ""),
+                                 getattr(args, "evidence", None) or [])
+    except RequirementError as error:
+        print("req landed: %s" % error, file=sys.stderr)
+        return 1
+    except (FleetdError, OSError) as error:
+        print("req landed: %s" % error, file=sys.stderr)
+        return 3
+    missing = [item["path"] for item in entry.get("evidence") or []
+               if not _requirement_evidence_exists(item["path"])]
+    if missing:
+        print("req landed: warn: 证据路径不存在（仍记为 %s）：%s"
+              % (entry["id"], "、".join(missing[:3])), file=sys.stderr)
+    if getattr(args, "json", False):
+        print(json.dumps(_requirement_payload(entry, missingEvidence=missing),
+                         ensure_ascii=True, indent=2))
+        return 0
+    print("%s 已落地（证据 %d 条）；用户还没确认，记得写进本轮「待你确认」段"
+          % (entry["id"], len(entry.get("evidence") or [])))
+    return 0
+
+
+def command_req_status(args):
+    _req_streams()
+    try:
+        entry = set_requirement_status(getattr(args, "id", ""), getattr(args, "status", ""))
+    except RequirementError as error:
+        print("req status: %s" % error, file=sys.stderr)
+        return 1
+    except (FleetdError, OSError) as error:
+        print("req status: %s" % error, file=sys.stderr)
+        return 3
+    if getattr(args, "json", False):
+        print(json.dumps(_requirement_payload(entry), ensure_ascii=True, indent=2))
+        return 0
+    print("%s → %s" % (entry["id"], REQ_STATUS_LABELS[entry["status"]]))
+    return 0
+
+
+def _requirement_evidence_exists(path):
+    text = str(path or "").strip()
+    if text == "" or "://" in text:
+        return True
+    candidates = [text]
+    if not os.path.isabs(text):
+        candidates.append(os.path.join(FLEET_WORKSPACE, text))
+    return any(os.path.exists(item) for item in candidates)
+
+
+def command_req_audit(args):
+    _req_streams()
+    audit = load_requirements_audit()
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "file": audit["file"], "counts": audit["counts"],
+                          "pending": audit["pending"], "blocked": audit["blocked"],
+                          "landedUnconfirmed": audit["landedUnconfirmed"],
+                          "noEvidence": audit["noEvidence"],
+                          "line": requirements_audit_line(audit),
+                          "error": audit.get("error")}, ensure_ascii=True, indent=2))
+        return 0
+    counts = audit["counts"]
+    if audit.get("error"):
+        print("req audit: warn: %s" % audit["error"], file=sys.stderr)
+    print("要求台账审计 · %d 条（已落地 %d / 待落地 %d / 受阻 %d / 已确认 %d）"
+          % (counts["total"], counts["landed"], counts["pending"], counts["blocked"],
+             counts["confirmed"]))
+    sections = (
+        ("未落地", audit["pending"] + audit["blocked"],
+         "fleetd req landed --id Rxx --evidence <path>"),
+        ("已落地但未经用户确认", audit["landedUnconfirmed"],
+         "fleetd req confirm --id Rxx"),
+        ("已落地但没有 evidence", audit["noEvidence"],
+         "fleetd req landed --id Rxx --evidence <path>"),
+    )
+    for title, items, hint in sections:
+        if not items:
+            print("  %s：无" % title)
+            continue
+        print("  %s（%d）：" % (title, len(items)))
+        for entry in items:
+            print("    " + requirement_line(entry))
+        print("    → %s" % hint)
+    line = requirements_audit_line(audit)
+    print("待你确认：%s" % (line or "无"))
+    return 0
+
+
+def command_req(args):
+    print("req: 子命令 add / list / confirm / landed / status / audit（fleetd req --help）",
+          file=sys.stderr)
+    return 2
 
 
 def _workspaces_config():
@@ -6024,12 +7009,11 @@ def _collect_inbox(cfg):
             value = str(verdict.get("value") or "")
             sha = str(facts.get("remote_head") or "")[:8]
             reviewed = str(verdict.get("head_sha") or "")
-            review_stale = (bool(reviewed) and bool(sha)
-                            and not str(facts.get("remote_head") or "").startswith(reviewed[:8]))
+            review_stale = bool(reviewed) and bool(sha) and not str(facts.get("remote_head") or "").startswith(reviewed[:8])
             if value in ("打回", "需验证") and not review_stale:
                 items.append({
                     "kind": "review", "workspace": name,
-                    "text": "评审 %s（阻塞%s 建议%s，note %s）" % (value, verdict.get("blocking"),
+                    "text": "AICR %s（阻塞%s 建议%s，note %s）" % (value, verdict.get("blocking"),
                                                               verdict.get("suggestions"), verdict.get("note_id")),
                     "action": "按评审修完再重评 / 回复评审",
                     "link": facts.get("web_url") or "", "head": sha, "at": verdict.get("at") or "",
@@ -6050,7 +7034,7 @@ def _collect_inbox(cfg):
             # 用户取消本地 review 要求后，这条检查只会产生噪音）。
             review_head = str(facts.get("remote_head") or facts.get("local_head") or "").strip()
             repo_path = ws.get("path")
-            if review_head and repo_path and ws.get("review_gate", True) is not False and local_review_dir():
+            if review_head and repo_path and ws.get("review_gate", True) is not False:
                 covered, _artifact = local_review_coverage(repo_path, review_head)
                 if not covered:
                     items.append({
@@ -6092,7 +7076,7 @@ def _collect_inbox(cfg):
                         "kind": "silent", "workspace": name,
                         "text": "worker %s 已 %d 分钟无事件（last=%s %s）" % (worker, int(age), snap[1], snap[0]),
                         "action": "问一下进度，或接管", "link": "", "head": "", "at": snap[0],
-                        "key": "silent:%s:%s" % (worker, snap[0]),
+                        "key": "silent:%s:%s" % (worker, snap[0]), "worker": worker,
                     })
     items.sort(key=lambda item: str(item.get("at") or ""), reverse=True)
     deduped, seen = [], set()
@@ -6166,15 +7150,19 @@ def command_threads(args):
             try:
                 verdict = facts.get("verdict") or {}
                 pipe = facts.get("pipeline") or {}
-                ext.append("评审 %s/%s · 流水线 %s · head %s（%s）" % (
+                ext.append("AICR %s/%s · 流水线 %s · head %s（%s）" % (
                     verdict.get("value"), verdict.get("blocking"), pipe.get("status"),
                     str(facts.get("remote_head") or "")[:8], facts.get("head_rel")))
             except Exception:  # noqa: BLE001 - facts 结构异常只影响这一行
                 ext.append("采集失败：facts 结构异常")
+        worker_session = aliases.get(worker.lower()) if worker else None
+        beat = beat_for_session(worker_session or tail.get("session"), beats)
         rows.append({"workspace": name, "path": ws.get("path"),
                      "session": tail.get("session"), "summary": _one_line(tail.get("text")),
                      "at": tail.get("at"), "facts": ext,
-                     "worker": worker or None, "workerBound": bound, "workerIssue": issue})
+                     "worker": worker or None, "workerBound": bound, "workerIssue": issue,
+                     "beat": _activity_phrase(beat) if beat else None,
+                     "beatState": (beat or {}).get("state") if beat else None})
     if getattr(args, "json", False):
         payload = {"generated_at": iso_now(), "threads": rows}
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
@@ -6187,6 +7175,9 @@ def command_threads(args):
                 print("  · worker 未绑定（%s：%s）" % (row.get("worker") or "未配置",
                                                     row.get("workerIssue") or "unknown"))
             print("  %s" % (row["summary"] or "（该会话还没有可读的汇报摘要）"))
+            if row.get("beat"):
+                print("  · 心跳：%s%s" % (row["beat"],
+                                          (" · " + row["beatState"]) if row.get("beatState") else ""))
             for line in row["facts"]:
                 print("  · %s" % line)
         except Exception as exc:  # noqa: BLE001 - 渲染失败也继续下一行
@@ -6195,9 +7186,20 @@ def command_threads(args):
 
 
 def command_inbox(args):
-    """fleetd inbox：只列需要人动手的事项（新项标 [NEW]，去重、最多 20 条）。"""
+    """fleetd inbox：只列需要人动手的事项（新项标 [NEW]，去重、最多 20 条）+ 心跳。"""
     cfg = _workspaces_config()
     items = _collect_inbox(cfg)
+    aliases = _alias_table()
+    beats = read_beats()
+    for item in items:
+        worker = str(item.get("worker") or "").strip()
+        session_id = aliases.get(worker.lower()) if worker else None
+        record = beat_for_session(session_id, beats) if session_id else None
+        if record:
+            item["beat"] = _activity_phrase(record)
+            item["beatState"] = record.get("state")
+            if record.get("note"):
+                item["beatNote"] = record.get("note")
     saved = _inbox_state()
     seen = set(saved.get("seen", []))
     new_items = []
@@ -6215,18 +7217,30 @@ def command_inbox(args):
     if not getattr(args, "dry_run", False):
         saved["seen"] = list(dict.fromkeys(list(seen) + [i["key"] for i in items]))[-200:]
         _save_inbox_state(saved)
+    beat_rows = [record for record in beats.values() if isinstance(record, dict)]
+    beat_rows.sort(key=lambda record: str(record.get("idleSeconds") or 0), reverse=True)
     if getattr(args, "json", False):
         print(json.dumps({"generated_at": iso_now(), "items": items,
-                          "new": [i["key"] for i in new_items]}, ensure_ascii=False, indent=2, default=str))
+                          "new": [i["key"] for i in new_items],
+                          "beats": beat_rows}, ensure_ascii=False, indent=2, default=str))
         return 0
     if not items:
         print("收件箱：没有需要你动手的事")
-        return 0
-    for item in items:
-        flag = "[NEW] " if item["new"] else "      "
-        print("%s%s · %s · 需要：%s%s" % (flag, item["workspace"], item["text"], item["action"],
-                                         (" · " + item["link"]) if item.get("link") else ""))
-    print("\n共 %d 条（新 %d 条），按时间倒序" % (len(items), len(new_items)))
+    else:
+        for item in items:
+            flag = "[NEW] " if item["new"] else "      "
+            print("%s%s · %s · 需要：%s%s" % (flag, item["workspace"], item["text"], item["action"],
+                                             (" · " + item["link"]) if item.get("link") else ""))
+            if item.get("beat"):
+                print("        · 心跳：%s%s" % (
+                    item["beat"], (" · 进度：" + str(item.get("beatNote"))[:80]) if item.get("beatNote") else ""))
+        print("\n共 %d 条（新 %d 条），按时间倒序" % (len(items), len(new_items)))
+    if beat_rows:
+        print("\n心跳（%d 个 worker）：" % len(beat_rows))
+        for record in beat_rows:
+            print("  · %s · %s · %s%s" % (
+                _beat_label(record), _activity_phrase(record), record.get("state") or "?",
+                (" · 进度：" + str(record.get("note"))[:80]) if record.get("note") else ""))
     return 0
 
 
@@ -6254,7 +7268,6 @@ def command_inbox(args):
 BEAT_STALE_SECONDS_DEFAULT = 300.0   # 5 分钟
 BEAT_DEAD_SECONDS_DEFAULT = 900.0    # 15 分钟
 BEAT_SCHEMA = 1
-BEAT_ACTIVE_STATUSES = ("queued", "dispatched", "running", "verifying", "rework", "needs_decision")
 INTERJECT_SCHEMA = 1
 INTERJECT_TEXT_LIMIT = 8000
 DSH_API_TIMEOUT_DEFAULT = 15.0
@@ -6394,8 +7407,10 @@ def session_activity(session_id, now_ms=None, tail_bytes=524288, max_events=400)
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     snapshot = {
         "sessionId": session_id, "logPath": None, "lastEventAt": None,
-        "lastEventMs": None, "lastEventKind": None, "lastTool": None,
+        "lastEventMs": None, "lastEventKind": None, "lastRawEventKind": None,
+        "lastTool": None,
         "openTools": [], "lastAssistantAt": None, "idleSeconds": None,
+        "turnRunning": False, "turn": None, "step": None, "turnStartedAt": None,
         "events": 0, "error": None,
     }
     try:
@@ -6415,29 +7430,50 @@ def session_activity(session_id, now_ms=None, tail_bytes=524288, max_events=400)
     snapshot["events"] = len(events)
     last_ms = None
     last_kind = None
+    last_raw_kind = None
     last_tool = None
     last_assistant_ms = None
     open_tools = {}
+    turn_running = False
+    turn_number = None
+    turn_step = None
+    turn_started_ms = None
     for event in events:
         if not isinstance(event, dict):
             continue
         stamp = event.get("time")
         if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
             last_ms = int(stamp)
-            last_kind = str(event.get("type") or "-")
+            last_raw_kind = str(event.get("type") or "-")
         kind = event.get("type")
         data = event.get("data") or {}
+        if kind == "turn/start":
+            turn_running = True
+            if isinstance(data.get("turn"), (int, float)) and not isinstance(data.get("turn"), bool):
+                turn_number = int(data["turn"])
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                turn_started_ms = int(stamp)
+        elif kind == "turn/end":
+            turn_running = False
+            if isinstance(data.get("turn"), (int, float)) and not isinstance(data.get("turn"), bool):
+                turn_number = int(data["turn"])
+        elif kind == "step/start":
+            if isinstance(data.get("step"), (int, float)) and not isinstance(data.get("step"), bool):
+                turn_step = int(data["step"])
         if kind == "assistant/message":
+            last_kind = "assistant/message"
             stamp = event.get("time")
             if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
                 last_assistant_ms = int(stamp)
         elif kind == "tool/call":
+            last_kind = "tool/call"
             call_id = str(data.get("callId") or "")
             name = str(data.get("name") or "-")
             if call_id:
                 open_tools[call_id] = name
             last_tool = name
         elif kind == "tool/result":
+            last_kind = "tool/result"
             message = data.get("message") or {}
             call_id = str(data.get("toolCallId") or message.get("toolCallId") or "")
             if call_id:
@@ -6445,16 +7481,21 @@ def session_activity(session_id, now_ms=None, tail_bytes=524288, max_events=400)
     if last_ms is None:
         try:
             last_ms = int(os.path.getmtime(path) * 1000)
-            last_kind = last_kind or "mtime"
+            last_raw_kind = last_raw_kind or "mtime"
         except OSError:
             return snapshot
     snapshot["lastEventMs"] = last_ms
     snapshot["lastEventAt"] = iso_from_ms(last_ms)
-    snapshot["lastEventKind"] = last_kind
+    snapshot["lastEventKind"] = last_kind or last_raw_kind
+    snapshot["lastRawEventKind"] = last_raw_kind
     snapshot["lastTool"] = last_tool
     snapshot["openTools"] = [name for name in open_tools.values() if name]
     snapshot["lastAssistantAt"] = iso_from_ms(last_assistant_ms) if last_assistant_ms else None
     snapshot["idleSeconds"] = max(0, int((now_ms - last_ms) / 1000))
+    snapshot["turnRunning"] = turn_running
+    snapshot["turn"] = turn_number
+    snapshot["step"] = turn_step
+    snapshot["turnStartedAt"] = iso_from_ms(turn_started_ms) if turn_started_ms else None
     return snapshot
 
 
@@ -6536,6 +7577,7 @@ def _beat_record(entry, activity, stale, dead, source="passive", note=None,
         "lastEventAt": activity.get("lastEventAt"),
         "lastEventMs": activity.get("lastEventMs"),
         "lastEventKind": activity.get("lastEventKind"),
+        "lastRawEventKind": activity.get("lastRawEventKind"),
         "lastTool": activity.get("lastTool"),
         "openTools": activity.get("openTools") or [],
         "lastAssistantAt": activity.get("lastAssistantAt"),
@@ -6640,13 +7682,14 @@ def _passive_beat(args):
     records = []
     for entry in targets.values():
         activity = session_activity(entry["sessionId"], now_ms=now_ms)
-        prior = previous.get(entry["sessionId"]) or {}
+        prior = beat_for_session(entry["sessionId"], previous) or {}
         record = _beat_record(entry, activity, stale, dead, source="passive",
                               note=prior.get("note"), last_beat_at=prior.get("lastBeatAt"))
         records.append(record)
     # Keep task-only active notes that have no bound session (still visible in inbox).
+    target_keys = {session_key(str(key)) for key in targets}
     for key, prior in previous.items():
-        if key in targets or prior.get("source") != "worker":
+        if session_key(str(key)) in target_keys or prior.get("source") != "worker":
             continue
         if prior.get("taskId") and not prior.get("sessionId"):
             records.append(prior)
@@ -6676,12 +7719,15 @@ def _passive_beat(args):
                 workers[sid] = {"level": "active", "lastEventMs": record.get("lastEventMs"),
                                 "at": now_iso}
             continue
-        if previous_level == level and prior.get("lastEventMs") == record.get("lastEventMs"):
-            continue  # same idle epoch, already reported
+        if (previous_level == level and prior.get("lastEventMs") == record.get("lastEventMs")
+                and not (notify and prior.get("silent"))):
+            continue  # same idle epoch, already reported (or drained by a real notify)
         text = _beat_alert_text(record, level)
         delivery = None
+        queued = False
         if notify and commander:
             delivery = _queue_lead_notice(commander, text, "%s-%s" % (sid, level))
+            queued = bool(delivery and delivery.get("queued"))
         event = {
             "schema": BEAT_SCHEMA, "at": now_iso,
             "kind": "beat-%s" % level, "level": level,
@@ -6693,8 +7739,19 @@ def _passive_beat(args):
             "text": text, "notify": delivery,
         }
         events.append(event)
-        workers[sid] = {"level": level, "lastEventMs": record.get("lastEventMs"),
-                        "at": now_iso, "notifiedAt": now_iso if delivery and delivery.get("queued") else None}
+        if queued:
+            workers[sid] = {"level": level, "lastEventMs": record.get("lastEventMs"),
+                            "at": now_iso, "notifiedAt": now_iso}
+        elif notify and commander:
+            # A failed relay write must not consume the alert: clear the epoch
+            # marker so the next --once retries the same stale/dead episode.
+            workers[sid] = {"level": level, "lastEventMs": None,
+                            "at": now_iso, "failedAt": now_iso}
+        else:
+            # --no-notify (or no commander) is an intentional quiet scan. Do not
+            # let it block a later real notify for the same idle epoch.
+            workers[sid] = {"level": level, "lastEventMs": record.get("lastEventMs"),
+                            "at": now_iso, "silent": True}
         if not dry_run:
             _append_jsonl(beat_events_path(), event)
     if not dry_run:
@@ -6759,8 +7816,12 @@ def _write_state_card(task_id, mutate):
 
 
 def _active_beat(args):
-    task_id = normalize_task_id(args.task)
-    note = normalize_report_note(args.note)
+    try:
+        task_id = normalize_task_id(args.task)
+        note = normalize_report_note(args.note)
+    except ReportError as exc:
+        print("beat: %s" % exc, file=sys.stderr)
+        return 1
     if note is None or str(note).strip() == "":
         print("beat: --note 不能为空", file=sys.stderr)
         return 1
@@ -6955,24 +8016,38 @@ def _session_row_active_questions(row):
 
 
 def _pending_question_events(session_id):
-    """Offline blocked check: ask_user_question tool/call without a tool/result."""
+    """Offline blocked check: ask_user_question tool/call without a tool/result.
+
+    A question is only "pending" when nothing moved after the call. If the agent
+    already received a steered answer (`user/message`) or moved on, the earlier
+    unanswered call is history, not a block.
+    """
     path = find_session_file(session_id) if session_id else None
     if not path:
         return []
     events = tail_session_events(path, tail_bytes=1048576, max_events=800) or []
     pending = {}
+    moved = set()
     for event in events:
         if not isinstance(event, dict):
             continue
         kind = event.get("type")
         data = event.get("data") or {}
         if kind == "tool/call" and str(data.get("name") or "") == "ask_user_question":
-            pending[str(data.get("callId") or "")] = event
+            call_id = str(data.get("callId") or "")
+            if call_id:
+                pending[call_id] = event
+                moved.discard(call_id)
         elif kind == "tool/result":
             message = data.get("message") or {}
             call_id = str(data.get("toolCallId") or message.get("toolCallId") or "")
             pending.pop(call_id, None)
-    return [event for event in pending.values() if event]
+        elif kind in ("user/message", "assistant/message", "step/end", "turn/end", "tool/call"):
+            # Any of these after the question means the turn moved on; it is not
+            # an unanswered question blocking the session anymore.
+            for call_id in list(pending):
+                moved.add(call_id)
+    return [event for call_id, event in pending.items() if call_id not in moved]
 
 
 def _session_tail_snapshot(session_id, tail_bytes=1048576, max_events=800):
@@ -7083,35 +8158,43 @@ def command_interject(args):
         print("interject: %s" % exc, file=sys.stderr)
         return 1
     token = uuid.uuid4().hex[:12]
+    requested_at = iso_now()
     message_text = "%s\n[fleetd-interject %s]" % (text, token)
     wait_seconds = 8.0 if args.wait_seconds is None else max(0.0, float(args.wait_seconds))
     before = _session_tail_snapshot(session_id)
     base_url = dsh_base_url(getattr(args, "url", None))
     api_error = None
     row = None
+    api_timeout = max(1.0, min(DSH_API_TIMEOUT_DEFAULT,
+                               wait_seconds if wait_seconds > 0 else 1.0))
     try:
-        row = dsh_session_row(session_id, base_url=base_url)
+        row = dsh_session_row(session_id, base_url=base_url, timeout=api_timeout)
     except DshApiError as exc:
         api_error = str(exc)
     active_questions = _session_row_active_questions(row) if row else []
-    pending_offline = _pending_question_events(session_id) if row is None else []
+    pending_offline = _pending_question_events(session_id)
     if active_questions or pending_offline:
         detail = ""
         if active_questions:
             detail = "active=%d" % len(active_questions)
         elif pending_offline:
             detail = "ask_user_question 未返回（seq %s）" % (pending_offline[-1].get("seq"))
+        blocked_message = "该会话被交互式提问阻塞，建议换人（%s；%s）" % (session_id, detail)
         record = {
-            "schema": INTERJECT_SCHEMA, "at": iso_now(), "target": args.target,
+            "schema": INTERJECT_SCHEMA, "at": requested_at, "completedAt": iso_now(), "target": args.target,
             "sessionId": session_id, "text": text, "token": token,
             "midTurn": bool(row.get("running")) if row else None,
             "degraded": False, "path": "blocked-question",
             "api": {"available": row is not None, "error": api_error},
-            "result": {"ok": False, "reason": "blocked-question", "detail": detail},
+            "result": {"ok": False, "reason": "blocked-question", "detail": detail,
+                       "message": blocked_message},
         }
         _append_jsonl(interject_log_path(), record)
-        print("interject: 该会话被交互式提问阻塞，建议换人（%s；%s）" % (session_id, detail))
-        print("  未投递：不会把指令塞进队列空等。先用 `fleetd send` 回答/取消问题，或换一个 worker。")
+        if getattr(args, "json", False):
+            print(json.dumps(record, ensure_ascii=False, indent=2, default=str))
+        else:
+            print("interject: %s" % blocked_message)
+            print("  未投递：不会把指令塞进队列空等。先用 `fleetd send` 回答/取消问题，或换一个 worker。")
         return 2
     mid_turn = bool(row.get("running")) if row else bool(
         before.get("turnStarts", 0) > before.get("turnEnds", 0))
@@ -7153,7 +8236,7 @@ def command_interject(args):
             degraded_reason = "DSH API 不可用，退回 relay 队列（下一 turn 生效）：%s" % (api_error or "unknown")
     if path is None:
         record = {
-            "schema": INTERJECT_SCHEMA, "at": iso_now(), "target": args.target,
+            "schema": INTERJECT_SCHEMA, "at": requested_at, "completedAt": iso_now(), "target": args.target,
             "sessionId": session_id, "text": text, "token": token, "midTurn": mid_turn,
             "degraded": True, "path": "failed",
             "api": {"available": row is not None, "error": api_error},
@@ -7162,11 +8245,11 @@ def command_interject(args):
         _append_jsonl(interject_log_path(), record)
         print("interject: 投递失败（%s）" % (api_error or "unknown"), file=sys.stderr)
         return 1
-    expected = "next-step" if path in ("steer", "cancel+resend") else "next-turn"
+    expected = "next-step" if path == "steer" else "next-turn"
     evidence = _wait_interject_evidence(session_id, token, before, wait_seconds,
                                         expected_target=expected)
     record = {
-        "schema": INTERJECT_SCHEMA, "at": iso_now(), "target": args.target,
+        "schema": INTERJECT_SCHEMA, "at": requested_at, "completedAt": iso_now(), "target": args.target,
         "sessionId": session_id, "text": text, "token": token, "midTurn": mid_turn,
         "degraded": degraded, "degradedReason": degraded_reason, "path": path,
         "api": {"available": row is not None, "running": row.get("running") if row else None,
@@ -7199,7 +8282,10 @@ def command_interject(args):
         else:
             print("  未观测到 agent/inbox/spliced（等待 %.1fs）" % evidence.get("waitedSeconds", 0))
         if evidence.get("newTurn"):
-            print("  ⚠ 出现新的 turn/start（%d 次）" % evidence.get("turnStartsAfter"))
+            if mid_turn:
+                print("  ⚠ 出现新的 turn/start（%d 次）" % evidence.get("turnStartsAfter"))
+            else:
+                print("  目标原本 idle：steer 起了一轮（不是运行中插话）")
         else:
             print("  turn：未新开（同一 turn 内）")
         if evidence.get("responded"):
@@ -7211,7 +8297,7 @@ def command_interject(args):
 
 
 def _worker_status_map():
-    """alias -> (HH:MM:SS, last_event)，来自 `fleetd status`。"""
+    """alias -> ("MM-DD HH:MM", last_event)，来自 `fleetd status`。"""
     try:
         proc = subprocess.run([sys.executable, os.path.abspath(__file__), "status"],
                               capture_output=True, text=True, encoding="utf-8",
@@ -7221,35 +8307,52 @@ def _worker_status_map():
     out = {}
     for line in (proc.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) >= 3 and re.match(r"^\d{2}:\d{2}:\d{2}$", parts[1]) and parts[2].startswith("last="):
+        # T220：status 时间列改成 MM-DD HH:MM（带日期）。这里同步解析，并保留旧的
+        # HH:MM:SS 分支，避免读到旧进程/旧日志时把 worker 静默判断整段丢掉。
+        if (len(parts) >= 4 and re.match(r"^\d{2}-\d{2}$", parts[1])
+                and re.match(r"^\d{2}:\d{2}$", parts[2]) and parts[3].startswith("last=")):
+            out[parts[0]] = ("%s %s" % (parts[1], parts[2]), parts[3][5:])
+        elif len(parts) >= 3 and re.match(r"^\d{2}:\d{2}:\d{2}$", parts[1]) and parts[2].startswith("last="):
             out[parts[0]] = (parts[1], parts[2][5:])
     return out
 
 
-def _minutes_since(hhmmss):
+def _minutes_since(stamp):
+    """把 status 的 MM-DD HH:MM（兼容旧 HH:MM:SS）换算成「距今分钟数」。"""
     try:
         now = datetime.datetime.now()
-        then = now.replace(hour=int(hhmmss[0:2]), minute=int(hhmmss[3:5]), second=int(hhmmss[6:8]), microsecond=0)
-        if then > now:
-            then = then - datetime.timedelta(days=1)
+        text = str(stamp).strip()
+        if re.match(r"^\d{2}-\d{2} \d{2}:\d{2}$", text):
+            then = datetime.datetime(now.year, int(text[0:2]), int(text[3:5]),
+                                    int(text[6:8]), int(text[9:11]))
+            if then > now:
+                then = then.replace(year=now.year - 1)
+        elif re.match(r"^\d{2}:\d{2}:\d{2}$", text):
+            then = now.replace(hour=int(text[0:2]), minute=int(text[3:5]),
+                               second=int(text[6:8]), microsecond=0)
+            if then > now:
+                then = then - datetime.timedelta(days=1)
+        else:
+            return None
         return (now - then).total_seconds() / 60.0
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, OverflowError):
         return None
 
 
 # ---------------------------------------------------------------------------
-# `fleetd review`：可选的本地 review 门禁（包装用户配置的 review.py）
+# `fleetd review`：本地 review 门禁（包装 <review-dir>/review.py）
 #
 # 机制：review.py 按 `config.json` 的 `match` 前缀找仓库条目并跑该条目的 prelint；
-# 未命中就 fail-closed 退 3（不调模型）。`catch-all` 条目可以兜住未登记仓库，
-# 靠「最长前缀优先」不会抢走已登记仓库，保证「未登记」最差也有基础检查。
+# 未命中就 fail-closed 退 3（不调模型）。配置里的 `catch-all` 条目用根前缀兜住
+# 所有仓库，靠「最长前缀优先」不会抢走已登记仓库，保证「未登记」最差也有
+# `git diff --check`，不再等于「没有覆盖」。
 #
 # 退出码语义原样透传：0=approve / 2=request_changes / 1,3=未验证（不得声称已评审）。
 # 只有 exit 0 才把 head 写进 `<git-common-dir>/local-review/last-reviewed-head`，
 # 下一次不带参数运行时据此自动改 `--since <上一轮 head>` 做增量。
 # ---------------------------------------------------------------------------
 
-LOCAL_REVIEW_DIR_DEFAULT = ""
+LOCAL_REVIEW_DIR_DEFAULT = os.path.join(os.path.expanduser("~"), "local-review")
 REVIEW_CATCH_ALL = "catch-all"
 REVIEW_EXIT_LABELS = {
     0: "approve",
@@ -7264,22 +8367,24 @@ _REVIEW_MODULE_CACHE = {}
 
 
 def local_review_dir():
-    """Directory holding the optional review.py gate; empty means not configured."""
-    value = os.environ.get("FLEET_REVIEW_DIR") or config_get("review", "dir", LOCAL_REVIEW_DIR_DEFAULT)
-    return os.path.expanduser(str(value).strip()) if isinstance(value, str) and value.strip() else ""
+    """Local review gate dir: `FLEET_REVIEW_DIR` / `LOCAL_REVIEW_DIR` / config / default."""
+    for name in ("FLEET_REVIEW_DIR", "LOCAL_REVIEW_DIR"):
+        value = os.environ.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    configured = _config_path("review", "dir", "")
+    return configured or LOCAL_REVIEW_DIR_DEFAULT
 
 
 def local_review_script():
-    directory = local_review_dir()
-    return os.path.join(directory, "review.py") if directory else ""
+    return os.path.join(local_review_dir(), "review.py")
 
 
 def local_review_config_path():
-    value = os.environ.get("FLEET_REVIEW_CONFIG")
+    value = os.environ.get("LOCAL_REVIEW_CONFIG")
     if isinstance(value, str) and value.strip():
-        return os.path.expanduser(value.strip())
-    directory = local_review_dir()
-    return os.path.join(directory, "config.json") if directory else ""
+        return value.strip()
+    return os.path.join(local_review_dir(), "config.json")
 
 
 def _review_module():
@@ -7291,8 +8396,6 @@ def _review_module():
     classifies catch-all correctly.
     """
     directory = local_review_dir()
-    if not directory:
-        return None
     if directory in _REVIEW_MODULE_CACHE:
         return _REVIEW_MODULE_CACHE[directory] or None
     module = None
@@ -7347,8 +8450,6 @@ def match_review_config(config, repo):
 
 def load_review_config(path=None):
     target = path or local_review_config_path()
-    if not target:
-        return {"version": 1, "repos": []}
     try:
         with open(target, encoding="utf-8-sig") as handle:
             data = json.load(handle)
@@ -7424,11 +8525,20 @@ def write_review_cursor(repo, head):
 
 
 def review_api_key():
-    """(key, source): process env only; name configurable (default FLEET_REVIEW_API_KEY)."""
-    env_name = str(config_get("review", "api_key_env", "FLEET_REVIEW_API_KEY") or "FLEET_REVIEW_API_KEY")
-    value = (os.environ.get(env_name) or "").strip()
+    """(key, source): User-level env first (PowerShell `GetEnvironmentVariable(...,'User')`), then process env."""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as handle:
+                raw, _kind = winreg.QueryValueEx(handle, "YCC_API_KEY")
+            user_value = str(raw or "").strip()
+        except (ImportError, OSError, ValueError):
+            user_value = ""
+        if user_value:
+            return user_value, "User 环境变量"
+    value = (os.environ.get("YCC_API_KEY") or "").strip()
     if value:
-        return value, "env " + env_name
+        return value, "进程环境变量"
     return "", None
 
 
@@ -7457,21 +8567,28 @@ def local_review_artifacts(repo, limit=REVIEW_ARTIFACT_SCAN_LIMIT):
 
 
 def local_review_coverage(repo, head):
-    """(covered, artifact): an approve artifact whose `target.head_sha` is this head."""
+    """(covered, artifact): the LATEST review artifact for this head is approve.
+
+    Artifacts are scanned newest-first. An older approve must not keep the gate
+    open after a newer request_changes for the same commit, so we only inspect
+    the newest matching head.
+    """
     wanted = str(head or "").strip().lower()
     if not wanted:
         return False, None
     for directory, payload in local_review_artifacts(repo):
         target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
         sha = str(target.get("head_sha") or "").strip().lower()
+        if sha != wanted:
+            continue
         verdict = str(payload.get("recommendation") or "").strip()
-        if sha == wanted and verdict == "approve":
-            return True, {
-                "dir": directory,
-                "reviewJson": os.path.join(directory, "review.json"),
-                "base": target.get("base_sha"),
-                "verdict": verdict,
-            }
+        artifact = {
+            "dir": directory,
+            "reviewJson": os.path.join(directory, "review.json"),
+            "base": target.get("base_sha"),
+            "verdict": verdict,
+        }
+        return verdict == "approve", artifact
     return False, None
 
 
@@ -7505,9 +8622,12 @@ def _review_printerr(message):
     print(message, file=sys.stderr, flush=True)
 
 
-def run_local_review(repo, since=None, base=None, timeout_min=None):
+def run_local_review(repo, since=None, base=None, timeout_min=None, gates=True):
     """Invoke review.py with an explicit report dir; never raises.
 
+    `gates=True` (default) adds `--gates --gates-enforce` so the local review
+    runs the same CI gates as the pipeline (notably the 65% new-function
+    coverage gate). `gates=False` is the explicit `--no-gates` opt-out.
     Returns {exitCode, runDir, payload, stdoutJson, stdout, stderr, logPath, head}.
     `exitCode` is review.py's own code (0/1/2/3), preserved on purpose.
     """
@@ -7516,8 +8636,10 @@ def run_local_review(repo, since=None, base=None, timeout_min=None):
     if not os.path.isfile(script):
         return {"exitCode": 3, "error": "找不到 %s" % script, "runDir": None, "payload": None}
     run_dir = _review_unique_out_dir(os.path.join(review_git_common_dir(repo), "local-review"))
-    command = [sys.executable, script, "--repo", repo, "--prelint", "--json",
-               "--out", run_dir, "--timeout", str(int(timeout_min))]
+    command = [sys.executable, script, "--repo", repo, "--prelint", "--json"]
+    if gates:
+        command += ["--gates", "--gates-enforce"]
+    command += ["--out", run_dir, "--timeout", str(int(timeout_min))]
     if since:
         command += ["--since", since]
     elif base:
@@ -7525,9 +8647,7 @@ def run_local_review(repo, since=None, base=None, timeout_min=None):
     env = os.environ.copy()
     key, _source = review_api_key()
     if key:
-        env_name = str(config_get("review", "api_key_env", "FLEET_REVIEW_API_KEY")
-                       or "FLEET_REVIEW_API_KEY")
-        env[env_name] = key
+        env["YCC_API_KEY"] = key
     try:
         os.makedirs(run_dir, exist_ok=True)
     except OSError as error:
@@ -7632,13 +8752,45 @@ def attach_task_evidence(task_id, paths):
         now_iso = iso_now()
         warnings = []
         task = dict(existing)
+        # The host's state POST rebuilds cards from a whitelist; report-owned
+        # fields may be missing OR turned into "" by the client's normalizeTasks.
+        # For a report-owned card the authority ledger is the source of truth, so
+        # restore note/noteAt/evidence/workspace/waiting_on BEFORE merging the new
+        # evidence — otherwise this append would erase them from the ledger too
+        # (T202 review P2 r3).
+        authority_entry = load_report_authority().get(task_key) or {}
+        owned = (str(task.get("source") or "") == "fleetd-report"
+                 or report_authority_covers(authority_entry, task))
+        if owned:
+            for field in ("note", "workspace", "waiting_on"):
+                value = authority_entry.get(field)
+                current = task.get(field)
+                if isinstance(value, str) and value and not (
+                        isinstance(current, str) and current):
+                    task[field] = value
+            if isinstance(authority_entry.get("noteAt"), str):
+                task.setdefault("noteAt", authority_entry["noteAt"])
+            if isinstance(authority_entry.get("evidence"), list):
+                merged = [dict(item) for item in authority_entry["evidence"]
+                          if isinstance(item, dict)]
+                seen = {item.get("path") for item in merged}
+                for item in task.get("evidence") or []:
+                    if isinstance(item, dict) and item.get("path") not in seen:
+                        merged.append(item)
+                        seen.add(item.get("path"))
+                task["evidence"] = merged
         try:
             task["evidence"] = merge_report_evidence(
                 task.get("evidence") if isinstance(task.get("evidence"), list) else None,
                 list(paths), now_iso, False, warnings)
         except ReportError as error:
             return False, str(error)
-        task["updatedAt"] = now_iso
+        # Evidence-only append must not turn a legacy/chat card into a
+        # `report`-owned card (T202 review P2): bumping updatedAt + writing the
+        # authority ledger would make report_owned_task() skip future chat
+        # reports for this card. Only keep an already report-owned card owned.
+        if owned:
+            task["updatedAt"] = now_iso
         new_tasks = [task if item is existing else item for item in tasks]
         state["tasks"] = new_tasks
         state["updatedAt"] = now_iso
@@ -7648,7 +8800,8 @@ def attach_task_evidence(task_id, paths):
             return False, "写 state.json 失败：%s" % error
         if not written:
             return False, "state.json 在写入过程中被改写，evidence 未附上"
-        remember_report_authority(task_key, now_iso, new_tasks, warnings, task)
+        if owned:
+            remember_report_authority(task_key, now_iso, new_tasks, warnings, task)
         return True, "evidence 已附到 %s（%d 条%s）" % (
             task_key, len(task["evidence"]),
             "；" + "；".join(warnings) if warnings else "")
@@ -7664,11 +8817,6 @@ def command_review(args):
             stream.reconfigure(errors="backslashreplace")
         except (AttributeError, ValueError):
             pass
-    if not local_review_dir():
-        _review_printerr(
-            "review: no review.py configured; set FLEET_REVIEW_DIR or review.dir in "
-            "~/.config/fleetcord/config.json (exit 3 = unverified)")
-        return 3
     requested = os.path.abspath(os.path.expanduser(str(getattr(args, "repo", None) or ".")))
     repo, error = review_repo_root(requested)
     if repo is None:
@@ -7677,8 +8825,8 @@ def command_review(args):
     key, key_source = review_api_key()
     if not key:
         _review_printerr(
-            "review: review API key is empty (see review.api_key_env in config.json): "
-            "no model was called, treated as unverified (exit 3)")
+            "review: YCC_API_KEY 为空（进程环境变量与 User 环境变量都没有）："
+            "未调用模型，按未验证处理（exit 3）")
         return 3
     if args.since and args.base:
         _review_printerr("review: --since 与 --base 互斥，二选一")
@@ -7733,7 +8881,8 @@ def command_review(args):
               flush=True)
 
     result = run_local_review(repo, since=since, base=base,
-                              timeout_min=getattr(args, "timeout_min", None))
+                              timeout_min=getattr(args, "timeout_min", None),
+                              gates=not getattr(args, "no_gates", False))
     summary = review_result_summary(result)
     exit_code = summary["exitCode"]
     run_dir = result.get("runDir")
@@ -7795,6 +8944,648 @@ def command_review(args):
 
 
 # ---------------------------------------------------------------------------
+# `fleetd preflight`：推送前硬前置检查（T243）
+#
+# 背景：`fleetd push` 原来只有 review 门禁。用户批准本轮跳过 review 后，CI 的
+# golangci-lint（revive unused-parameter）才在流水线上把构建打挂——失败得太晚，
+# 代价是一整轮 CI。这里补一道与 review 无关的静态检查门，`push` 必须先过它：
+#   go build ./...
+#   go vet ./...（超时才退回 ./internal/...，并在报告里注明）
+#   golangci-lint run --config .golangci.yml --new-from-rev=<base> --tests=false
+#
+# 语义：
+#   * 没有 go.mod -> `skipped: not a Go repository`，exit 0（前端暂不接入）；
+#   * 基线：显式 --base 优先；否则 origin/dev > origin/main > origin/master 的
+#     merge-base；都取不到 -> exit 3（先 git fetch，或显式给 --base）；
+#   * 全部通过 -> 0；任一命令非 0 -> 2；命令不存在/超时/基线取不到 -> 3；
+#   * 2 和 3 都算「未通过」，push 一律拒绝；`--no-review-gate` 绕不过，只有
+#     push 上的 `--no-preflight` 能显式豁免（stderr 醒目警告 + 写入推送日志）。
+#
+# 每条命令都记录 argv、耗时、退出码和输出尾部（默认末 20 行）；push 被拒时
+# 原样打印失败命令与尾部，省得再去 CI 日志里翻。
+# ---------------------------------------------------------------------------
+
+PREFLIGHT_TIMEOUT_MIN_DEFAULT = 15.0
+PREFLIGHT_TAIL_LINES = 20
+PREFLIGHT_BASE_REFS = ("origin/dev", "origin/main", "origin/master")
+PREFLIGHT_CONFIG_FILE = ".golangci.yml"
+PREFLIGHT_PUSH_LOG_FILE = "push.log"
+PREFLIGHT_ENV_TIMEOUT = "FLEETD_PREFLIGHT_TIMEOUT_MIN"
+PREFLIGHT_EXIT_OK = 0
+PREFLIGHT_EXIT_VIOLATION = 2
+PREFLIGHT_EXIT_INFRA = 3
+
+
+def preflight_timeout_min(value=None):
+    """单条命令超时（分钟）：显式参数 > 环境变量 > 默认 15。"""
+    for candidate in (value, os.environ.get(PREFLIGHT_ENV_TIMEOUT)):
+        if candidate is None or (isinstance(candidate, str) and not candidate.strip()):
+            continue
+        try:
+            minutes = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if minutes > 0:
+            return minutes
+    return PREFLIGHT_TIMEOUT_MIN_DEFAULT
+
+
+def _preflight_tail(text, lines=PREFLIGHT_TAIL_LINES):
+    rows = [row.rstrip() for row in str(text or "").splitlines() if row.strip()]
+    return "\n".join(rows[-lines:])
+
+
+def _preflight_timeout_output(error):
+    parts = []
+    for stream in (getattr(error, "stdout", None), getattr(error, "stderr", None)):
+        if isinstance(stream, bytes):
+            stream = stream.decode("utf-8", "replace")
+        if stream and str(stream).strip():
+            parts.append(str(stream))
+    return "\n".join(parts)
+
+
+def preflight_which(name, env=None):
+    """(resolved path, error)：shutil.which 认 PATHEXT，Windows 的 .cmd 包装也能跑。"""
+    search_path = (env if env is not None else os.environ).get("PATH")
+    try:
+        found = shutil.which(name, path=search_path)
+    except (OSError, ValueError):
+        found = None
+    if not found:
+        return None, "找不到可执行文件 %s（不在 PATH 中）" % name
+    return found, None
+
+
+def preflight_base(repo, explicit=None):
+    """(base_sha, ref_label, error)：显式 --base 优先，否则按固定顺序 merge-base。"""
+    explicit = str(explicit or "").strip()
+    if explicit:
+        code, out, err = _review_git(repo, "merge-base", "HEAD", explicit)
+        if code != 0 or not out:
+            return None, None, (
+                "显式基线 %r 取不到 merge-base（git merge-base HEAD %s 失败：%s）"
+                % (explicit, explicit, err or "exit %d" % code))
+        return out, explicit, None
+    for ref in PREFLIGHT_BASE_REFS:
+        code, out, _err = _review_git(repo, "merge-base", "HEAD", ref)
+        if code == 0 and out:
+            return out, ref, None
+    return None, None, (
+        "取不到基线：%s 都不存在或无法 merge-base（先 git fetch origin，或用 --base 指定）"
+        % " / ".join(PREFLIGHT_BASE_REFS))
+
+
+def preflight_display(name, argv):
+    return " ".join([name] + [str(part) for part in argv])
+
+
+def preflight_config_args(repo, notes):
+    """和 CI 用同一条命令：始终显式 --config .golangci.yml。
+
+    缺文件时仍按原样传参（golangci-lint 自己会报错），只额外记一条 note，
+    免得有人以为 preflight 偷偷换了配置。
+    """
+    if not os.path.isfile(os.path.join(repo, PREFLIGHT_CONFIG_FILE)):
+        notes.append("未找到 %s：仍按 CI 命令显式传 --config（缺失时 golangci-lint 会报错）"
+                     % PREFLIGHT_CONFIG_FILE)
+    return ["--config", PREFLIGHT_CONFIG_FILE]
+
+
+def preflight_run_command(tool, name, argv, repo, env, timeout_sec, label=None):
+    """执行一条检查命令；任何异常都折成记录，绝不抛出。"""
+    started = time.time()
+    prefix = label or name
+    record = {
+        "name": name,
+        "command": [prefix] + [str(part) for part in argv],
+        "display": preflight_display(prefix, argv),
+        "exitCode": None,
+        "ok": False,
+        "durationMs": 0,
+        "tail": "",
+        "error": None,
+        "timedOut": False,
+        "skipped": False,
+    }
+    try:
+        proc = subprocess.run(
+            [tool] + [str(part) for part in argv], cwd=repo, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as error:
+        record["timedOut"] = True
+        timeout_label = ("%.0f 秒" % timeout_sec if timeout_sec < 60
+                         else "%.1f 分钟" % (timeout_sec / 60.0))
+        record["error"] = (
+            "命令超时（%s；可用 --timeout-min 或 %s 调整）"
+            % (timeout_label, PREFLIGHT_ENV_TIMEOUT))
+        record["durationMs"] = int((time.time() - started) * 1000)
+        record["tail"] = _preflight_tail(_preflight_timeout_output(error))
+        return record
+    except OSError as error:
+        record["error"] = "无法执行 %s：%s" % (record["display"], error)
+        record["durationMs"] = int((time.time() - started) * 1000)
+        return record
+    record["exitCode"] = proc.returncode
+    record["ok"] = proc.returncode == 0
+    record["durationMs"] = int((time.time() - started) * 1000)
+    record["tail"] = _preflight_tail("\n".join(
+        part for part in (proc.stdout, proc.stderr) if part and part.strip()))
+    return record
+
+
+def preflight_vet_records(tool, repo, env, timeout_sec, notes):
+    """go vet ./...；只有超时才退回 ./internal/...，并保留两条记录说明原因。"""
+    first = preflight_run_command(
+        tool, "vet", ["vet", "./..."], repo, env, timeout_sec, label="go")
+    internal = os.path.join(repo, "internal")
+    if not first.get("timedOut") or not os.path.isdir(internal):
+        return [first], first
+    notes.append("go vet ./... 超时，已退回 go vet ./internal/...（报告中注明，覆盖率下降）")
+    first["superseded"] = True
+    second = preflight_run_command(
+        tool, "vet", ["vet", "./internal/..."], repo, env, timeout_sec, label="go")
+    second["note"] = "go vet ./... 超时，退回 ./internal/..."
+    second["fallback"] = True
+    return [first, second], second
+
+
+def _preflight_failure(record):
+    return {
+        "name": record.get("name"),
+        "display": record.get("display"),
+        "exitCode": record.get("exitCode"),
+        "error": record.get("error"),
+        "timedOut": bool(record.get("timedOut")),
+        "durationMs": record.get("durationMs"),
+        "tail": record.get("tail") or "",
+    }
+
+
+def run_preflight(repo, base=None, timeout_min=None, env=None):
+    """跑推前检查；不抛异常。返回报告 dict（含 exitCode）。
+
+    退出码语义见本节注释：0 全过/非 Go 跳过，2 有违规或命令失败，3 环境问题
+    （命令不存在、超时、git 基线取不到）。3 优先于 2：环境不可信时不能当作「只
+    有代码问题」放行。
+    """
+    directory = os.path.abspath(os.path.expanduser(str(repo or ".")))
+    report = {
+        "ok": False,
+        "skipped": False,
+        "reason": None,
+        "repo": directory,
+        "head": None,
+        "go": False,
+        "workDir": None,
+        "base": None,
+        "baseRef": None,
+        "timeoutMin": preflight_timeout_min(timeout_min),
+        "commands": [],
+        "failures": [],
+        "notes": [],
+        "error": None,
+        "exitCode": PREFLIGHT_EXIT_INFRA,
+    }
+    if not os.path.isdir(directory):
+        report["error"] = "目录不存在：%s" % directory
+        return report
+    git_root, git_error = review_repo_root(directory)
+    candidates = [directory]
+    if git_root and os.path.realpath(git_root) != os.path.realpath(directory):
+        candidates.append(git_root)
+    if not any(os.path.isfile(os.path.join(path, "go.mod")) for path in candidates):
+        report.update({
+            "ok": True, "skipped": True, "exitCode": PREFLIGHT_EXIT_OK,
+            "reason": "not a Go repository",
+        })
+        return report
+    report["go"] = True
+    if git_root is None:
+        report["error"] = "是 Go 仓库但不是 git 仓库（%s）：无法取基线" % (
+            git_error or "找不到 .git")
+        return report
+    report["repo"] = git_root
+    go_dir = next(
+        (path for path in candidates
+         if os.path.isfile(os.path.join(path, "go.mod"))), git_root)
+    report["workDir"] = go_dir
+    if os.path.realpath(go_dir) != os.path.realpath(git_root):
+        report["notes"].append(
+            "go.mod 在子目录 %s：检查在该目录执行" % go_dir)
+    head = review_git_head(git_root)
+    if not head:
+        report["error"] = "无法解析 HEAD（空仓库或 unborn branch）"
+        return report
+    report["head"] = head
+    base_sha, base_ref, base_error = preflight_base(git_root, base)
+    if base_error:
+        report["error"] = base_error
+        return report
+    report["base"], report["baseRef"] = base_sha, base_ref
+
+    run_env = dict(os.environ if env is None else env)
+    timeout_sec = max(1.0, float(report["timeoutMin"]) * 60.0)
+    go_bin, go_error = preflight_which("go", run_env)
+    lint_bin, lint_error = preflight_which("golangci-lint", run_env)
+    config_args = preflight_config_args(go_dir, report["notes"])
+    specs = (
+        ("build", "go", go_bin, ["build", "./..."], go_error),
+        ("vet", "go", go_bin, ["vet", "./..."], go_error),
+        ("lint", "golangci-lint", lint_bin, ["run"] + config_args
+         + ["--new-from-rev=%s" % base_sha, "--tests=false"], lint_error),
+    )
+    failures = []
+    aborted_reason = None
+    for name, tool_name, tool, argv, tool_error in specs:
+        display = preflight_display(tool_name, argv)
+        if aborted_reason:
+            report["commands"].append({
+                "name": name, "command": [tool_name] + list(argv),
+                "display": display,
+                "exitCode": None, "ok": False, "durationMs": 0, "tail": "",
+                "error": None, "timedOut": False, "skipped": True,
+                "reason": aborted_reason,
+            })
+            continue
+        if tool is None:
+            record = {
+                "name": name, "command": [tool_name] + list(argv),
+                "display": display,
+                "exitCode": None, "ok": False, "durationMs": 0, "tail": "",
+                "error": tool_error, "timedOut": False, "skipped": False,
+            }
+            report["commands"].append(record)
+            failures.append(record)
+            aborted_reason = "上一条命令无法执行，后续检查未运行"
+            continue
+        if name == "vet":
+            records, chosen = preflight_vet_records(
+                tool, go_dir, run_env, timeout_sec, report["notes"])
+            report["commands"].extend(records)
+        else:
+            chosen = preflight_run_command(
+                tool, name, argv, go_dir, run_env, timeout_sec, label=tool_name)
+            report["commands"].append(chosen)
+        if chosen.get("timedOut"):
+            failures.append(chosen)
+            aborted_reason = "上一条命令超时，后续检查未运行"
+        elif not chosen.get("ok"):
+            failures.append(chosen)
+    report["failures"] = [_preflight_failure(record) for record in failures]
+    if any(record.get("error") or record.get("timedOut") for record in failures):
+        report["exitCode"] = PREFLIGHT_EXIT_INFRA
+        if report["error"] is None:
+            report["error"] = failures[0].get("error") or failures[0].get("display")
+    elif failures:
+        report["exitCode"] = PREFLIGHT_EXIT_VIOLATION
+    else:
+        report["exitCode"] = PREFLIGHT_EXIT_OK
+        report["ok"] = True
+    return report
+
+
+def preflight_push_summary(report):
+    """push 输出/日志里的 preflight 摘要（保留失败命令与输出尾部）。"""
+    return {
+        "ok": bool(report.get("ok")),
+        "skipped": bool(report.get("skipped")),
+        "exempt": bool(report.get("exempt")),
+        "exitCode": report.get("exitCode"),
+        "repo": report.get("repo"),
+        "head": report.get("head"),
+        "base": report.get("base"),
+        "baseRef": report.get("baseRef"),
+        "error": report.get("error"),
+        "failures": report.get("failures") or [],
+        "commands": [
+            {
+                "display": item.get("display"),
+                "exitCode": item.get("exitCode"),
+                "ok": item.get("ok"),
+                "durationMs": item.get("durationMs"),
+                "skipped": item.get("skipped"),
+                "error": item.get("error"),
+                "tail": item.get("tail"),
+            }
+            for item in report.get("commands") or []
+        ],
+    }
+
+
+def push_log_path(repo):
+    """Append-only 推送审计日志：<git-common-dir>/fleetd/push.log。"""
+    return os.path.join(review_git_common_dir(repo), "fleetd", PREFLIGHT_PUSH_LOG_FILE)
+
+
+def append_push_log(repo, entry):
+    """尽力追加一行；日志坏了不能反过来阻塞或伪造推送结果。"""
+    path = push_log_path(repo)
+    payload = dict(entry)
+    payload.setdefault("at", iso_now())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    except OSError as error:
+        _review_printerr("push: 写推送日志失败（%s）：%s" % (path, error))
+        return None
+    return path
+
+
+def _push_log_event(repo, payload, event, **extra):
+    entry = {
+        "event": event,
+        "repo": payload.get("repo"),
+        "head": payload.get("head"),
+        "branch": payload.get("branch"),
+        "remote": payload.get("remote"),
+        "dryRun": payload.get("dryRun"),
+        "preflight": payload.get("preflight"),
+        "review": {
+            "allowed": payload.get("allowed"),
+            "dir": payload.get("reviewDir"),
+            "json": payload.get("reviewJson"),
+        },
+    }
+    entry.update(extra)
+    return append_push_log(repo, entry)
+
+
+def print_preflight_report(report):
+    if report.get("skipped"):
+        print("skipped: not a Go repository")
+        return
+    print("preflight: repo=%s head=%s base=%s (%s) timeout=%gmin" % (
+        report.get("repo"), report.get("head") or "?",
+        report.get("base") or "?", report.get("baseRef") or "?",
+        float(report.get("timeoutMin") or 0)))
+    for record in report.get("commands") or []:
+        if record.get("skipped"):
+            print("  [skip] %s（%s）" % (record.get("display"), record.get("reason")))
+            continue
+        if record.get("superseded"):
+            state = "superseded"
+        elif record.get("error"):
+            state = "error"
+        elif record.get("ok"):
+            state = "ok"
+        else:
+            state = "fail"
+        print("  [%s] %s  exit=%s  %sms" % (
+            state, record.get("display"), record.get("exitCode"),
+            record.get("durationMs")))
+        if record.get("note"):
+            print("         note: %s" % record["note"])
+        if state not in ("ok", "superseded"):
+            if record.get("error"):
+                print("         %s" % record["error"])
+            for line in str(record.get("tail") or "").splitlines():
+                print("         | %s" % line)
+    for note in report.get("notes") or []:
+        print("  note: %s" % note)
+    if report.get("error") and not report.get("commands"):
+        print("  error: %s" % report["error"])
+    if report.get("exitCode") == PREFLIGHT_EXIT_OK:
+        print("preflight: PASS（%d 条检查全部通过）" % len(report.get("commands") or []))
+    else:
+        names = ", ".join(
+            item.get("display") or item.get("name") or "?"
+            for item in report.get("failures") or [])
+        print("preflight: FAIL exit=%s（%s）" % (
+            report.get("exitCode"), names or report.get("error") or "?"))
+
+
+def command_preflight(args):
+    """`fleetd preflight --repo <path> [--base <ref>] [--json] [--timeout-min N]`.
+
+    退出码：0 全过（或非 Go 仓库 skipped）/ 2 有违规或命令失败 / 3 环境问题。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    report = run_preflight(
+        getattr(args, "repo", None) or ".",
+        base=getattr(args, "base", None),
+        timeout_min=getattr(args, "timeout_min", None))
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    else:
+        print_preflight_report(report)
+    return int(report.get("exitCode") or 0)
+
+
+def command_push(args):
+    """`fleetd push --repo <path> [--remote origin] [--branch <name>] [--force-with-lease]`.
+
+    Gate 1 (T243, runs FIRST): `fleetd preflight` — Go repos must pass
+    `go build ./...`, `go vet ./...` and `golangci-lint ... --new-from-rev=<base>`.
+    Any failure refuses the push (preflight exit 2 violation / 3 infra) before the
+    review gate is even consulted and before git push. `--no-review-gate` cannot
+    bypass it; only the explicit `--no-preflight` exempts (loud stderr warning +
+    an entry in `<git-common-dir>/fleetd/push.log`).
+
+    Gate 2 (T202 addendum): the commit being pushed must have a
+    `local-review/*/review.json` with `target.head_sha == <head>` and
+    `recommendation == approve` (= review.py exit 0). Missing artifact ->
+    refuse with exit 2 and never call git push.
+
+    Exit codes: 0 pushed (or --dry-run passed both gates) / 2 refused (preflight
+    violation or no approve artifact) / 3 not a git repo, unreadable HEAD,
+    preflight infra error / git push's own code passthrough.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    requested = os.path.abspath(os.path.expanduser(str(getattr(args, "repo", None) or ".")))
+    repo, error = review_repo_root(requested)
+    if repo is None:
+        _review_printerr("push: %s 不是 git 仓库（%s）" % (requested, error))
+        return 3
+    head = review_git_head(repo)
+    if not head:
+        _review_printerr("push: 无法解析 HEAD（空仓库或 unborn branch）")
+        return 3
+    branch = str(getattr(args, "branch", None) or "").strip()
+    if not branch:
+        # Default to the current branch so `fleetd push` behaves like
+        # `git push origin <current>` even when no upstream is configured
+        # (`git push origin` alone would fail for a new branch).
+        code, current, _err = _review_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        if code == 0 and current and current != "HEAD":
+            branch = current
+    target = head
+    if branch:
+        # Only a plain local branch name is accepted. A refspec like
+        # `feature:main`, `+refs/...`, `:branch` or a glob would let the
+        # checked commit differ from the pushed one (T202 review P2), so
+        # validate the name and resolve its tip before allowing the push.
+        fmt_code, _fmt_out, _fmt_err = _review_git(repo, "check-ref-format", "--branch", branch)
+        if fmt_code != 0:
+            _review_printerr(
+                "push: --branch %r 不是合法的本地分支名（不支持 refspec/通配）；"
+                "只接受单一分支名" % branch)
+            return 3
+        # Only refs/heads/<branch> is a local branch. `origin/main`, tags and
+        # `refs/...` spellings resolve through rev-parse too, but pushing them
+        # would create a non-branch ref on the remote.
+        code, resolved, _err = _review_git(
+            repo, "rev-parse", "--verify", "refs/heads/%s^{commit}" % branch)
+        if code != 0 or not resolved:
+            _review_printerr(
+                "push: --branch %r 不是本地分支（只接受 refs/heads 下已存在的分支）；"
+                "先 checkout 或改传本地分支名" % branch)
+            return 3
+        target = resolved
+    remote = str(getattr(args, "remote", None) or "origin").strip() or "origin"
+    command = ["git", "push"]
+    if getattr(args, "force_with_lease", False):
+        command.append("--force-with-lease")
+    command.append(remote)
+    if branch:
+        # Explicit refspec: never let git infer a non-branch destination.
+        command.append("refs/heads/%s:refs/heads/%s" % (branch, branch))
+    payload = {
+        "ok": False,
+        "allowed": False,
+        "repo": repo,
+        "head": target,
+        "branch": branch or None,
+        "remote": remote,
+        "reviewDir": None,
+        "reviewJson": None,
+        "command": command,
+        "dryRun": bool(getattr(args, "dry_run", False)),
+        "pushed": False,
+        "preflight": None,
+    }
+    # T243: 推前硬检查必须先于 review 门禁。preflight 非 0 时直接拒绝：不进
+    # review 判定、不调用 git push。`--no-review-gate` 语义不变，两者互不替代；
+    # 只有显式 `--no-preflight` 能豁免（stderr 醒目警告 + 写进推送日志）。
+    if getattr(args, "no_preflight", False):
+        payload["preflight"] = {
+            "ok": True,
+            "skipped": True,
+            "exempt": True,
+            "exitCode": PREFLIGHT_EXIT_OK,
+            "reason": "exempted by --no-preflight",
+            "failures": [],
+            "commands": [],
+        }
+        log_path = _push_log_event(repo, payload, "preflight-exempt")
+        _review_printerr("=" * 78)
+        _review_printerr("WARNING: --no-preflight 已显式跳过推前硬检查"
+                         "（go build / go vet / golangci-lint）。")
+        _review_printerr("         本次推送不保证通过 CI；review 门禁仍然生效，"
+                         "本参数不改变 --no-review-gate 的语义。")
+        if log_path:
+            _review_printerr("         豁免已写入推送日志：%s" % log_path)
+        else:
+            _review_printerr("         推送日志写入失败，豁免无法留痕（见上方错误）")
+        _review_printerr("=" * 78)
+    else:
+        preflight_report = run_preflight(
+            repo, base=getattr(args, "preflight_base", None))
+        payload["preflight"] = preflight_push_summary(preflight_report)
+        preflight_ok = preflight_report.get("exitCode") == PREFLIGHT_EXIT_OK
+        _push_log_event(
+            repo, payload, "preflight-ok" if preflight_ok else "preflight-blocked")
+        if not preflight_ok:
+            exit_code = int(preflight_report.get("exitCode") or PREFLIGHT_EXIT_INFRA)
+            _review_printerr(
+                "push: preflight 未通过（exit %d），拒绝推送（先修好再推）" % exit_code)
+            if preflight_report.get("error") and not preflight_report.get("commands"):
+                _review_printerr("  %s" % preflight_report["error"])
+            for failure in preflight_report.get("failures") or []:
+                _review_printerr("  $ %s  exit=%s%s" % (
+                    failure.get("display"), failure.get("exitCode"),
+                    ("  " + failure["error"]) if failure.get("error") else ""))
+                for line in str(failure.get("tail") or "").splitlines():
+                    _review_printerr("      | " + line)
+            for record in preflight_report.get("commands") or []:
+                if record.get("skipped"):
+                    _review_printerr("  [skip] %s（%s）"
+                                     % (record.get("display"), record.get("reason")))
+            _review_printerr("  修好后重跑；确需豁免用 --no-preflight"
+                             "（会打警告并写推送日志）")
+            payload["error"] = "preflight 未通过（exit %d）：%s" % (
+                exit_code,
+                ", ".join(item.get("display") or "?"
+                          for item in preflight_report.get("failures") or [])
+                or preflight_report.get("error") or "?")
+            if getattr(args, "json", False):
+                print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            return exit_code
+    covered, artifact = local_review_coverage(repo, target)
+    payload.update({
+        "allowed": bool(covered),
+        "reviewDir": (artifact or {}).get("dir"),
+        "reviewJson": (artifact or {}).get("reviewJson"),
+    })
+    if not covered and not getattr(args, "no_review_gate", False):
+        message = ("HEAD %s 没有 exit 0 的本地 review 产物，先跑 fleetd review"
+                   "（python tools\\fleetd.py review --repo %s）" % (target, repo))
+        _review_printerr("push: " + message)
+        payload["error"] = message
+        _push_log_event(repo, payload, "refused", reason="review-gate", error=message)
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        return 2
+    if getattr(args, "dry_run", False):
+        payload.update({"ok": True, "pushed": False})
+        _push_log_event(repo, payload, "dry-run")
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        else:
+            preflight_state = payload.get("preflight") or {}
+            if preflight_state.get("exempt"):
+                print("push: preflight 已豁免（--no-preflight，已记录到推送日志）")
+            elif preflight_state.get("skipped"):
+                print("push: preflight skipped（not a Go repository）")
+            else:
+                print("push: preflight ok（base=%s）"
+                      % (preflight_state.get("base") or "?"))
+            print("push: HEAD %s 已有 approve 产物：%s" % (target, payload["reviewDir"]))
+            print("push: 将执行 %s（--dry-run：未执行）" % " ".join(command))
+        return 0
+    try:
+        proc = subprocess.run(
+            command, cwd=repo, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+    except OSError as error:
+        _review_printerr("push: 启动 git push 失败：%s" % error)
+        payload["error"] = str(error)
+        _push_log_event(repo, payload, "push-error", error=str(error))
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        return 3
+    output = "\n".join(part for part in (proc.stdout, proc.stderr) if part and part.strip())
+    if output:
+        print(output.rstrip())
+    payload.update({
+        "ok": proc.returncode == 0,
+        "pushed": proc.returncode == 0,
+        "exitCode": proc.returncode,
+    })
+    _push_log_event(repo, payload,
+                    "pushed" if proc.returncode == 0 else "push-failed",
+                    exitCode=proc.returncode)
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        print("push: head=%s review=%s pushExit=%d"
+              % (target, payload["reviewJson"] or payload["reviewDir"], proc.returncode))
+    return proc.returncode
+
+
+# ---------------------------------------------------------------------------
 # `fleetd watch`：看板常驻循环
 #
 # T179 removed the old `watch` entry point while the thin wrappers
@@ -7810,12 +9601,22 @@ def command_review(args):
 WATCH_EVENTS_FILE = "events_state.json"
 WATCH_PID_FILE = "watch.pid"
 WATCH_LOG_FILE = "watch.log"
+WATCH_STDERR_FILE = "watch.stderr.log"
 # T200: this used to be `WATCH_LOCK_FILE = "watch.lock"` here, which clobbered
 # the parse-reports constant at the top of the file (also named WATCH_LOCK_FILE)
 # because both are module-level assignments. Keep a distinct name so the two
 # resident processes never share a lock file again.
 FLEET_WATCH_LOCK_FILE = "watch.lock"
-WATCH_INTERVAL_DEFAULT = 120.0
+WATCH_INTERVAL_DEFAULT = 30.0
+HEARTBEAT_LEDGER_FILE = "heartbeat-ledger.json"
+HEARTBEAT_MINUTES_DEFAULT = 10.0
+# T216: a pure tool switch is noisy while an agent runs many short commands.
+# turn/start, turn/end and card field changes always push; a tool-only change
+# is merged (recorded, not pushed) when the last push is younger than this.
+HEARTBEAT_TOOL_MERGE_SECONDS = 300.0
+# Only these card states mean "still running"; verifying/needs_decision await a
+# human and must not generate periodic heartbeats.
+HEARTBEAT_ACTIVE_STATUSES = frozenset({"running", "dispatched", "rework"})
 
 
 def watch_dir():
@@ -7864,6 +9665,36 @@ def watch_pid_path():
     return os.path.join(watch_dir(), WATCH_PID_FILE)
 
 
+def watch_stderr_path():
+    return os.path.join(watch_dir(), WATCH_STDERR_FILE)
+
+
+def _ensure_utf8_streams():
+    """Make console prints UTF-8 even when Windows starts us on cp936.
+
+    The resident watch may be started by a hidden console whose default code
+    page is GBK. `print()` would then raise UnicodeEncodeError on characters
+    outside cp936 (e.g. emoji/rare CJK) and the exception would escape the
+    loop. Reconfiguring is best-effort: a replaced stream may not support it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _watch_stderr_log(text):
+    """Append a crash traceback to watch.stderr.log (UTF-8); never raise."""
+    try:
+        os.makedirs(watch_dir(), exist_ok=True)
+        with open(watch_stderr_path(), "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(str(text).rstrip("\n") + "\n")
+            handle.flush()
+    except Exception:  # noqa: BLE001 - crash logging must never mask the crash
+        pass
+
+
 def _watch_log(line):
     """Append one UTF-8 line (BOM on a fresh file) to the watch log; never raise."""
     path = watch_log_path()
@@ -7874,7 +9705,7 @@ def _watch_log(line):
                   newline="\n") as handle:
             handle.write(str(line).rstrip("\n") + "\n")
             handle.flush()
-    except OSError:
+    except Exception:  # noqa: BLE001 - logging must never kill the watch loop
         pass
 
 
@@ -7977,7 +9808,7 @@ def _watch_lock_payload(interval):
 def _read_watch_lock(path=None):
     """Read `watch.lock`; never raise. {} means "no lock file".
 
-    Tolerates the transitional file whose byte 0 is still pinned by the previous
+    Tolerates the transitional file whose byte 0 is still pinned by the pre-T200
     `parse-reports` instance (it used this path as its OS lock): a full read
     fails, so retry from offset 1 and drop the foreign first byte.
     """
@@ -8072,7 +9903,12 @@ def _remove_watch_lock(path, pid):
 
 def _watch_cmdline_is_dashboard(cmdline):
     """Is this command line a `fleetd watch` instance (not parse-reports --watch)?"""
-    tokens = str(cmdline or "").replace("\\", "/").split()
+    text = str(cmdline or "")
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        tokens = text.split()
+    tokens = [token.strip("\"'").replace("\\", "/") for token in tokens]
     if not any(token.endswith("fleetd.py") for token in tokens):
         return False
     if "parse-reports" in tokens:
@@ -8091,6 +9927,11 @@ def _watch_lock_stale_reason(holder):
         return "pid=%d not alive" % pid
     if _watch_cmdline_is_dashboard(holder.get("cmdline")):
         return None  # a genuine live watch: caller must refuse, not steal
+    if not holder.get("cmdline"):
+        # Pre-T200 legacy metadata is a bare pid. A live pid cannot be proven
+        # stale, and the old process does not hold watch.instance.lock, so
+        # default to refusing instead of silently starting a second watcher.
+        return None
     return "pid=%d alive but not a fleetd watch" % pid
 
 
@@ -8203,6 +10044,496 @@ def _watch_card_status(ws, cards, aliases):
     return str(related[0].get("status") or "unknown")
 
 
+def heartbeat_ledger_path():
+    return os.path.join(watch_dir(), HEARTBEAT_LEDGER_FILE)
+
+
+def load_heartbeat_ledger():
+    """Persist per-worker lastPushedAt/lastState so a restart never re-pushes."""
+    try:
+        with open(heartbeat_ledger_path(), "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and isinstance(data.get("workers"), dict):
+            data.setdefault("version", 1)
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "workers": {}}
+
+
+def save_heartbeat_ledger(ledger):
+    path = heartbeat_ledger_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp-%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(ledger, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        return None
+    except OSError as error:
+        return str(error)
+
+
+def requirements_audit_ledger_path():
+    return os.path.join(watch_dir(), REQUIREMENTS_AUDIT_LEDGER_FILE)
+
+
+def load_requirements_audit_ledger():
+    """签名台账：watch 只在要求台账的待确认集合变化时提示一次。"""
+    try:
+        with open(requirements_audit_ledger_path(), "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict):
+            data.setdefault("version", 1)
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1}
+
+
+def save_requirements_audit_ledger(ledger):
+    path = requirements_audit_ledger_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp-%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(ledger, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        return None
+    except OSError as error:
+        return str(error)
+
+
+def _watch_requirements_audit(args, state, errors, now):
+    """Push the requirement audit at most once per distinct待确认集合（T217）。
+
+    Reuses the heartbeat relay path (low priority queue, no interject). The
+    ledger stores only the signature: unchanged → silent (this is the "每轮不
+    刷屏" requirement); empty audit → clear the signature without pushing.
+    """
+    audit = load_requirements_audit()
+    line = requirements_audit_line(audit, limit=4)
+    ledger = load_requirements_audit_ledger()
+    signature = requirements_audit_signature(audit)
+    result = {"file": requirements_audit_ledger_path(), "signature": signature,
+              "counts": audit.get("counts"), "text": "", "state": "unchanged",
+              "messageId": None}
+    if audit.get("error"):
+        errors.append("requirements audit: %s" % audit["error"])
+    if not line:
+        if ledger.get("signature"):
+            ledger.pop("signature", None)
+            ledger.pop("lastText", None)
+            ledger.pop("lastMessageId", None)
+            ledger.pop("pushedAt", None)
+            if not getattr(args, "dry_run", False):
+                save_error = save_requirements_audit_ledger(ledger)
+                if save_error:
+                    errors.append("requirements audit ledger: %s" % save_error)
+        result["state"] = "clear"
+        return result
+    if signature == ledger.get("signature"):
+        return result
+    text = requirements_audit_notice(audit)
+    result["text"] = text
+    if getattr(args, "dry_run", False):
+        result["state"] = "would-push"
+        return result
+    target = str(getattr(args, "notify", None) or "").strip()
+    if not target and isinstance(state, dict):
+        commander = state.get("commanderSessionId")
+        target = commander.strip() if isinstance(commander, str) else ""
+    if not target:
+        result["state"] = "no-target"
+        return result
+    # Never enqueue an alias: the relay host addresses Sessions by id, so a
+    # literal "lead" would retry 180 times and dead-letter (T216 route fix).
+    try:
+        target = resolve_target(target, load_targets())
+    except SystemExit as error:
+        errors.append("requirements audit target %r: %s" % (target, error))
+        result["state"] = "no-target"
+        return result
+    delivery = _heartbeat_notify(target, text, "requirements", errors)
+    if not delivery:
+        result["state"] = "enqueue-failed"
+        return result
+    ledger.update({"signature": signature, "pushedAt": _local_iso(now),
+                   "lastText": text, "lastMessageId": delivery.get("messageId"),
+                   "target": target})
+    save_error = save_requirements_audit_ledger(ledger)
+    if save_error:
+        errors.append("requirements audit ledger: %s" % save_error)
+    result.update({"state": "pushed", "messageId": delivery.get("messageId"),
+                   "target": target})
+    return result
+
+
+def _heartbeat_minutes(ws):
+    raw = ws.get("heartbeat_minutes", HEARTBEAT_MINUTES_DEFAULT)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = HEARTBEAT_MINUTES_DEFAULT
+    return max(0.0, value)
+
+
+def _workspace_session_id(ws, aliases):
+    """Resolve the workspace's bound session id (worker alias first, then session)."""
+    worker = str(ws.get("worker") or "").strip()
+    if worker:
+        session_id = aliases.get(worker.lower())
+        if session_id:
+            return str(session_id), worker
+    session = str(ws.get("session") or "").strip()
+    if session:
+        try:
+            return str(resolve_target(session, load_targets())), worker or session
+        except SystemExit:
+            return None, worker or session
+    return None, worker
+
+
+def _active_workspace_card(ws, cards, aliases):
+    """The newest non-terminal, non-archived card bound to this workspace."""
+    related = _workspace_cards(ws, cards, aliases)
+    related = sorted(related, key=lambda task: str(
+        (task or {}).get("updatedAt") or (task or {}).get("reportedAt") or ""), reverse=True)
+    for task in related:
+        if not isinstance(task, dict):
+            continue
+        if isinstance(task.get("archivedAt"), str) and task["archivedAt"] != "":
+            continue
+        if str(task.get("status") or "") in ("passed", "failed", "paused", "cancelled"):
+            continue
+        return task
+    return None
+
+
+def _heartbeat_card_key(card):
+    return json.dumps({
+        key: card.get(key) for key in
+        ("id", "status", "round", "updatedAt", "note", "next_action", "acceptance", "archivedAt")
+    }, ensure_ascii=False, sort_keys=True)
+
+
+def _heartbeat_state_key(snapshot, card):
+    """Meaningful state only: turn start/end, tool switch, card field changes.
+
+    Deliberately excludes `lastEventMs`/`step`: including them would push on
+    every assistant token/step and turn the heartbeat into a spam channel.
+    """
+    return json.dumps({
+        "running": bool(snapshot.get("turnRunning")),
+        "turn": snapshot.get("turn"),
+        "tool": (snapshot.get("openTools") or [None])[0],
+        "card": _heartbeat_card_key(card),
+    }, ensure_ascii=False, sort_keys=True)
+
+
+def _heartbeat_state_fields(state_key):
+    """Parse a stored `lastState`; a legacy/corrupt value is "unknown"."""
+    if not isinstance(state_key, str) or state_key == "":
+        return None
+    try:
+        data = json.loads(state_key)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _heartbeat_change_class(prior_state, state_key):
+    """Classify a heartbeat state difference (T216 throttle).
+
+    - ``"hard"``: turn start/end or any card field changed -> push immediately;
+    - ``"tool"``: only the current tool changed -> eligible for 5-minute merge;
+    - ``None``: same meaningful state.
+    """
+    prior = _heartbeat_state_fields(prior_state)
+    current = _heartbeat_state_fields(state_key)
+    if prior is None or current is None:
+        return "hard"  # no trustworthy baseline: one push is safer than silence
+    for key in ("running", "turn", "card"):
+        if prior.get(key) != current.get(key):
+            return "hard"
+    if prior.get("tool") != current.get("tool"):
+        return "tool"
+    return None
+
+
+
+def _heartbeat_duration(snapshot, now):
+    started = parse_iso_timestamp(snapshot.get("turnStartedAt"))
+    if snapshot.get("turnRunning") and started is not None:
+        seconds = max(0, int((now - started).total_seconds()))
+        return "已跑 %dm%02ds" % (seconds // 60, seconds % 60)
+    idle = snapshot.get("idleSeconds")
+    if idle is None:
+        return "本 turn 已结束"
+    return "本 turn 已结束（空闲 %dm）" % (int(idle) // 60)
+
+
+def _heartbeat_text(workspace, card, snapshot, kind, now):
+    status = str(card.get("status") or "?")
+    task_ids = str(card.get("id") or "?")
+    tool = (snapshot.get("openTools") or [None])[0] or snapshot.get("lastTool") or "-"
+    last_kind = str(snapshot.get("lastEventKind") or "-")
+    last_at = str(snapshot.get("lastEventAt") or "-")
+    clock = last_at[11:19] if len(last_at) >= 19 else last_at
+    return ("【心跳·%s】%s · %s · 状态 %s · %s · 最后事件 %s %s · 当前工具 %s"
+            % (kind, workspace, task_ids, status, _heartbeat_duration(snapshot, now),
+               last_kind, clock, tool))
+
+
+def _session_active_within(session_id, now=None, minutes=10.0):
+    """Cheap liveness hint for a notify target (best-effort, never raises)."""
+    if not session_id:
+        return False
+    now = now or _now_local()
+    try:
+        snapshot = session_activity(session_id, now_ms=int(now.timestamp() * 1000))
+    except Exception:  # noqa: BLE001 - a missing/broken session log means "unknown"
+        return False
+    if not isinstance(snapshot, dict):
+        return False
+    if snapshot.get("turnRunning"):
+        return True
+    last = parse_iso_timestamp(snapshot.get("lastEventAt"))
+    if last is None:
+        return False
+    return (now - last).total_seconds() <= max(1.0, minutes) * 60
+
+
+def _relay_recent_outcomes(message_ids):
+    """Latest relay-log outcome per heartbeat message id (tail read, best-effort)."""
+    wanted = {str(item) for item in message_ids if item}
+    outcomes = {}
+    if not wanted:
+        return outcomes
+    try:
+        size = os.path.getsize(RELAY_LOG)
+        with open(RELAY_LOG, "rb") as handle:
+            handle.seek(max(0, size - 300000))
+            text = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return outcomes
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        message_id = str(record.get("messageId") or "")
+        if message_id in wanted:
+            outcomes[message_id] = str(record.get("outcome") or "")
+    return outcomes
+
+
+def _audit_heartbeat_delivery(workers, now):
+    """Record delivered/retry/dead for queued heartbeats.
+
+    The ledger used to stop at "enqueued", so a line could be reported as
+    "pushed" while the host never delivered it ("no live agent", stale alias,
+    expired after 180 retries). Reading the host's relay-log tail turns that
+    into an explicit, logged outcome on the next cycle.
+    """
+    pending = {
+        key: worker.get("lastMessageId")
+        for key, worker in workers.items()
+        if isinstance(worker, dict) and worker.get("lastMessageId")
+    }
+    if not pending:
+        return False
+    outcomes = _relay_recent_outcomes(pending.values())
+    changed = False
+    for key, message_id in pending.items():
+        outcome = outcomes.get(str(message_id))
+        if not outcome:
+            continue
+        worker = workers.get(key)
+        if not isinstance(worker, dict):
+            continue
+        # "retry 12/180: ..." changes on every host attempt; log the transition
+        # (queued -> retry -> delivered/dead) instead of one line per retry.
+        kind = "retry" if outcome.startswith("retry") else outcome
+        changed = changed or worker.get("lastOutcome") != outcome
+        worker["lastOutcome"] = outcome
+        worker["lastOutcomeAt"] = _local_iso(now)
+        if worker.get("lastOutcomeKind") == kind:
+            continue
+        worker["lastOutcomeKind"] = kind
+        if kind.startswith("delivered"):
+            _watch_log("heartbeat delivered workspace=%s id=%s outcome=%s"
+                       % (worker.get("workspace"), message_id, outcome))
+        elif "dead" in kind or "expired" in kind:
+            _watch_log("warn: heartbeat dead-letter workspace=%s id=%s outcome=%s"
+                       % (worker.get("workspace"), message_id, outcome))
+        else:
+            _watch_log("warn: heartbeat not delivered yet workspace=%s id=%s outcome=%s"
+                       " (host keeps retrying)" % (worker.get("workspace"), message_id, outcome))
+    return changed
+
+
+def _heartbeat_target(ws, args, state, now=None):
+    """Per-workspace notify, else --notify, else the pinned commander.
+
+    A configured alias can go stale (the old lead session). If it resolves to a
+    session that has not been active for a while and the commander session is
+    different, fall back to the commander and log why; otherwise every retry
+    would keep talking to a dead session.
+    """
+    candidate = str(ws.get("notify") or "").strip()
+    if candidate == "":
+        candidate = str(getattr(args, "notify", None) or "").strip()
+    target = None
+    if candidate:
+        try:
+            target = resolve_target(candidate, load_targets())
+        except SystemExit:
+            target = None
+    commander = state.get("commanderSessionId") if isinstance(state, dict) else None
+    commander = commander.strip() if isinstance(commander, str) else None
+    if target and commander and target != commander and not _session_active_within(target, now):
+        _watch_log("heartbeat target %s inactive; falling back to commander %s"
+                   % (target, commander))
+        target = commander
+    if target:
+        return target
+    if commander:
+        return commander
+    try:
+        return resolve_target("lead", load_targets())
+    except SystemExit:
+        return None
+
+
+def _heartbeat_notify(session_id, text, workspace, errors):
+    message_id = "fleet-heartbeat-%s-%s" % (
+        re.sub(r"[^A-Za-z0-9_.-]", "-", str(workspace))[:24], uuid.uuid4().hex[:8])
+    try:
+        enqueue_relay_notice(session_id, text, message_id, {
+            "source": "fleet-heartbeat", "kind": "heartbeat", "workspace": str(workspace),
+        })
+        _watch_log("heartbeat queued workspace=%s target=%s id=%s chars=%d"
+                   % (workspace, session_id, message_id, len(text)))
+        return {"sessionId": session_id, "messageId": message_id, "chars": len(text)}
+    except Exception as error:  # noqa: BLE001 - a failed push is retried, never fatal
+        errors.append("heartbeat %s not queued: %s" % (workspace, error))
+        _watch_log("warn: heartbeat not queued workspace=%s target=%s error=%s: %s"
+                   " (retry next cycle)"
+                   % (workspace, session_id, type(error).__name__, error))
+        return None
+
+
+def _watch_heartbeats(cfg, cards, aliases, state, args, now, errors):
+    """Per-workspace state-change / N-minute heartbeats (T212).
+
+    - only non-terminal, running-ish cards;
+    - one push per meaningful state change (turn/tool/card);
+    - otherwise one summary per `heartbeat_minutes`;
+    - ledger update only after a successful relay enqueue, so a failed push
+      retries next cycle and a restart does not duplicate a sent line.
+    """
+    ledger = load_heartbeat_ledger()
+    workers = ledger.setdefault("workers", {})
+    pushed, skipped = [], []
+    changed_ledger = False
+    if _audit_heartbeat_delivery(workers, now):
+        changed_ledger = True
+    for ws in cfg.get("workspaces") or []:
+        if not isinstance(ws, dict):
+            continue
+        name = str(ws.get("name") or ws.get("path") or "workspace")
+        minutes = _heartbeat_minutes(ws)
+        if minutes <= 0:
+            skipped.append({"workspace": name, "reason": "heartbeat disabled"})
+            continue
+        session_id, worker = _workspace_session_id(ws, aliases)
+        if not session_id:
+            skipped.append({"workspace": name, "reason": "no bound session"})
+            continue
+        card = _active_workspace_card(ws, cards, aliases)
+        if card is None:
+            skipped.append({"workspace": name, "reason": "no non-terminal card"})
+            continue
+        status = str(card.get("status") or "")
+        snapshot = session_activity(session_id, now_ms=int(now.timestamp() * 1000))
+        if not (snapshot.get("turnRunning") or status in HEARTBEAT_ACTIVE_STATUSES):
+            skipped.append({"workspace": name, "reason": "not running"})
+            continue
+        key = "%s|%s" % (name, session_id)
+        prior = workers.get(key) if isinstance(workers.get(key), dict) else {}
+        state_key = _heartbeat_state_key(snapshot, card)
+        change = _heartbeat_change_class(prior.get("lastState"), state_key)
+        kind = None
+        if change == "hard":
+            # turn/start, turn/end or a card field change: always push.
+            kind = "变化"
+        elif change == "tool":
+            last = parse_iso_timestamp(prior.get("lastPushedAt"))
+            if last is not None and (now - last).total_seconds() < HEARTBEAT_TOOL_MERGE_SECONDS:
+                # Merge: remember the new tool so the next cycle is quiet and
+                # the next periodic summary carries it, but do not push now.
+                merged = dict(prior)
+                merged["lastState"] = state_key
+                merged["lastMergedAt"] = _local_iso(now)
+                merged["lastMergedTool"] = (_heartbeat_state_fields(state_key) or {}).get("tool")
+                workers[key] = merged
+                changed_ledger = True
+                skipped.append({"workspace": name,
+                                "reason": "tool switch merged (<%dmin)"
+                                          % int(HEARTBEAT_TOOL_MERGE_SECONDS // 60)})
+                continue
+            kind = "变化"
+        elif prior.get("lastPushedAt"):
+            last = parse_iso_timestamp(prior.get("lastPushedAt"))
+            if last is not None and (now - last).total_seconds() >= minutes * 60:
+                kind = "%g分钟" % minutes
+        if kind is None:
+            skipped.append({"workspace": name, "reason": "unchanged, not due"})
+            continue
+        text = _heartbeat_text(name, card, snapshot, kind, now)
+        if getattr(args, "dry_run", False):
+            pushed.append({"workspace": name, "kind": kind, "text": text,
+                           "dryRun": True, "messageId": None})
+            continue
+        target = _heartbeat_target(ws, args, state, now)
+        if not target:
+            errors.append("heartbeat %s: no notify target" % name)
+            skipped.append({"workspace": name, "reason": "no notify target"})
+            continue
+        delivery = _heartbeat_notify(target, text, name, errors)
+        if not delivery:
+            skipped.append({"workspace": name, "reason": "relay enqueue failed"})
+            continue
+        workers[key] = {
+            "workspace": name, "worker": worker, "sessionId": session_id,
+            "lastState": state_key, "lastPushedAt": _local_iso(now),
+            "lastEventAt": snapshot.get("lastEventAt"),
+            "lastEventKind": snapshot.get("lastEventKind"),
+            "cardStatus": status, "cardId": card.get("id"),
+            "turnStartedAt": snapshot.get("turnStartedAt"),
+            "lastKind": kind, "lastMessageId": delivery.get("messageId"),
+            "lastTarget": target, "lastOutcome": "queued",
+        }
+        changed_ledger = True
+        pushed.append({"workspace": name, "kind": kind, "text": text,
+                       "messageId": delivery.get("messageId"),
+                       "target": target})
+    save_error = None
+    if changed_ledger and not getattr(args, "dry_run", False):
+        save_error = save_heartbeat_ledger(ledger)
+        if save_error:
+            errors.append("heartbeat ledger: %s" % save_error)
+    return {"pushed": pushed, "skipped": skipped, "ledger": heartbeat_ledger_path(),
+            "saveError": save_error}
+
+
 def _watch_worker_events(events_state, cfg, cards, aliases, now, stale_minutes):
     """Silent-worker events with the T180 guards (unbound alias / terminal cards)."""
     events, unbound = [], []
@@ -8286,8 +10617,6 @@ def _watch_review_missing_events(events_state, facts_items):
     Deduped by object+head so a resident watch does not re-nag every cycle.
     """
     events = []
-    if not local_review_dir():
-        return events
     seen = events_state.setdefault("reviewMissing", {})
     for spec, ws, facts in facts_items:
         if not isinstance(facts, dict) or facts.get("error"):
@@ -8343,9 +10672,9 @@ def _watch_notify(events, target, errors=None):
     return {"sessionId": session_id, "messageId": message_id, "chars": len(text)}
 
 
-def watch_cycle(args, cycle=1):
-    """One read-only pass: facts -> events, guarded worker silence, deploy news."""
-    now = _now_local()
+def watch_cycle(args, cycle=1, now=None):
+    """One read-only pass: facts -> events, worker silence, deploy news, heartbeats."""
+    now = now or _now_local()
     cfg = _workspaces_config()
     errors = []
     try:
@@ -8366,12 +10695,22 @@ def watch_cycle(args, cycle=1):
     deploy_events = _watch_deploy_events(events_state, cfg, first_run)
     events = fact_events + review_events + worker_events + deploy_events
     errors.extend(fact_errors)
-    save_error = save_watch_events(events_state, events_path)
-    if save_error:
-        errors.append("events state: %s" % save_error)
+    heartbeats = _watch_heartbeats(cfg, cards, aliases, state, args, now, errors)
+    requirements = _watch_requirements_audit(args, state, errors, now)
     notified = None
-    if events and getattr(args, "notify", None) and not getattr(args, "dry_run", False):
+    notify_requested = bool(events and getattr(args, "notify", None)
+                            and not getattr(args, "dry_run", False))
+    if notify_requested:
         notified = _watch_notify(events, args.notify, errors)
+    # Only advance the event cursors when the notification actually landed.
+    # A failed relay write must leave the events pending so the next cycle
+    # re-emits them instead of silently losing the wake-up.
+    if notify_requested and notified is None:
+        errors.append("watch notify failed; event cursors not advanced (retry next cycle)")
+    else:
+        save_error = save_watch_events(events_state, events_path)
+        if save_error:
+            errors.append("events state: %s" % save_error)
     return {
         "ok": True,
         "cycle": cycle,
@@ -8385,6 +10724,9 @@ def watch_cycle(args, cycle=1):
         "unboundWorkers": unbound,
         "errors": errors,
         "notified": notified,
+        "heartbeats": heartbeats,
+        "requirements": requirements,
+        "routeIssues": commander_route_issues(state, load_targets()),
         "eventsState": events_path,
     }
 
@@ -8408,6 +10750,11 @@ def _print_watch(payload, args):
             print("  %s" % event, flush=True)
     for item in payload.get("unboundWorkers") or []:
         print("  · worker 未绑定：%s（%s）" % (item.get("workspace"), item.get("issue")))
+    for hb in (payload.get("heartbeats") or {}).get("pushed") or []:
+        print("  ⏱ %s" % hb.get("text"), flush=True)
+    req = payload.get("requirements") or {}
+    if req.get("state") in ("pushed", "would-push"):
+        print("  · %s" % req.get("text"), flush=True)
     for error in payload.get("errors") or []:
         print("  warn: %s" % error, file=sys.stderr, flush=True)
 
@@ -8466,11 +10813,62 @@ def command_watch(args):
             pass
 
 
+def _watch_console(text, stream=None):
+    """Best-effort console print; a closed/hidden console must never kill the loop."""
+    try:
+        print(text, file=stream or sys.stdout, flush=True)
+    except Exception:  # noqa: BLE001 - print is diagnostics, not control flow
+        pass
+
+
+def _record_watch_crash(cycle, error):
+    """Persist one crash (traceback -> watch.stderr.log, line -> watch.log).
+
+    Never raises: this runs inside an ``except`` handler and a failing logger
+    must not turn a recoverable cycle error into a silent daemon exit.
+    """
+    stamp = _local_iso()
+    try:
+        detail = traceback.format_exc()
+    except Exception:  # noqa: BLE001 - format_exc itself never raises in practice
+        detail = "%s: %s" % (type(error).__name__, error)
+    _watch_stderr_log("[%s] watch cycle #%d crashed\n%s" % (stamp, cycle, detail))
+    _watch_log("[%s] cycle #%d error: %s: %s (retrying)"
+               % (stamp[11:19], cycle, type(error).__name__, error))
+    _watch_console("[%s] watch cycle #%d error: %s: %s (retrying)"
+                   % (stamp[11:19], cycle, type(error).__name__, error),
+                   stream=sys.stderr)
+
+
+def _watch_cycle_guarded(args, cycle):
+    """Run one cycle; never let a cycle kill the resident loop.
+
+    The previous loop caught only ``FleetdError``/``OSError`` around
+    ``watch_cycle`` and printed *outside* that try. A UnicodeEncodeError from a
+    hidden cp936 console, a TypeError from a malformed state file, or a broken
+    stdout pipe could therefore escape the loop and terminate the daemon with
+    no Python cleanup (no "watch stop" line). ``SystemExit`` is included on
+    purpose: an argparse/``sys.exit`` inside a helper must end that one cycle,
+    not the resident daemon. Every exception now goes to ``watch.stderr.log``
+    with a traceback plus one watch.log line, and the loop continues.
+    """
+    try:
+        payload = watch_cycle(args, cycle)
+        _print_watch(payload, args)
+        return payload
+    except KeyboardInterrupt:
+        raise
+    except (SystemExit, Exception) as error:  # noqa: BLE001 - resident loop survives any cycle
+        _record_watch_crash(cycle, error)
+        return None
+
+
 def _resident_watch(args, interval):
+    _ensure_utf8_streams()
     os.makedirs(watch_dir(), exist_ok=True)
     # One-shot stop file: consume a leftover request before starting, otherwise a
     # new instance would exit on its first loop check and look successfully up
-    # while running zero cycles (review P3).
+    # while running zero cycles (T200 review P3).
     if os.path.exists(fleet_watch_stop_path()):
         try:
             os.unlink(fleet_watch_stop_path())
@@ -8488,19 +10886,27 @@ def _resident_watch(args, interval):
         stale_reason = _watch_lock_stale_reason(holder)
         if stale_reason:
             line = "break stale lock (%s)" % stale_reason
-            print("watch: " + line, flush=True)
+            _watch_console("watch: " + line)
             _watch_log(line)
             if holder.get("legacy"):
                 hint = ("legacy watch.lock has no cmdline；若 pid 是 pre-T200 的旧 watch，"
                         "请先停掉它（新实例只认 %s）"
                         % os.path.basename(fleet_watch_guard_path()))
-                print("watch: hint: " + hint, flush=True)
+                _watch_console("watch: hint: " + hint)
                 _watch_log("hint: " + hint)
         else:
+            legacy_holder = bool(holder.get("legacy")) or not holder.get("cmdline")
+            if legacy_holder and not getattr(args, "force", False):
+                message = ("watch: 检测到活着的 legacy watch.lock pid=%s（无 cmdline，可能是 pre-T200 实例）；"
+                           "无法证明它已停，默认拒绝启动。先手动停掉旧进程，或用 --force 确认接管"
+                           % pid)
+                _watch_console(message)
+                _watch_log(message)
+                return 3
             warn = ("live-looking metadata pid=%s does not hold %s；按 guard 裁决接管。"
                     "若这是 pre-T200 的旧 watch，请先手动停掉它"
                     % (pid, os.path.basename(fleet_watch_guard_path())))
-            print("watch: warning: " + warn, flush=True)
+            _watch_console("watch: warning: " + warn)
             _watch_log("warn: " + warn)
     if not _write_watch_lock(lock_path, _watch_lock_payload(interval)):
         _watch_log("warn: could not write watch.lock metadata at %s" % lock_path)
@@ -8511,43 +10917,53 @@ def _resident_watch(args, interval):
     except OSError:
         pass
     started = _local_iso()
-    print("watch: pid=%d interval=%.1fs lock=%s log=%s stop=%s"
-          % (os.getpid(), interval, lock_path, watch_log_path(),
-             fleet_watch_stop_path()), flush=True)
+    _watch_console("watch: pid=%d interval=%.1fs lock=%s log=%s stop=%s"
+                   % (os.getpid(), interval, lock_path, watch_log_path(),
+                      fleet_watch_stop_path()))
     _watch_log("watch start pid=%d interval=%.1fs notify=%s at %s"
                % (os.getpid(), interval, getattr(args, "notify", None), started))
+    # T216: a drifted lead/commander alias makes heartbeats target a dead
+    # session. Surface it once at startup instead of rediscovering it silently.
+    try:
+        route_issues = commander_route_issues(_decode_state(_read_state_bytes()),
+                                              load_targets())
+    except (FleetdError, OSError) as error:
+        route_issues = ["state.json unreadable: %s" % error]
+    for issue in route_issues:
+        _watch_log("warn: commander route drift: %s" % issue)
     cycle = 0
     try:
         while True:
-            if os.path.exists(fleet_watch_stop_path()):
-                print("watch: stop request seen", flush=True)
-                try:
-                    os.unlink(fleet_watch_stop_path())
-                except OSError:
-                    pass
-                _watch_log("watch stop request consumed at %s" % _local_iso())
-                break
-            cycle += 1
             try:
-                payload = watch_cycle(args, cycle)
-            except (FleetdError, OSError) as error:
-                # A resident dashboard must survive one bad cycle (state file
-                # being rewritten, GitLab DNS blip, ...) — retry next interval.
-                print("[%s] watch cycle error: %s (retrying)"
-                      % (_local_iso()[11:19], error), file=sys.stderr, flush=True)
-                _watch_log("[%s] cycle #%d error: %s (retrying)"
-                           % (_local_iso()[11:19], cycle, error))
+                if os.path.exists(fleet_watch_stop_path()):
+                    _watch_console("watch: stop request seen")
+                    try:
+                        os.unlink(fleet_watch_stop_path())
+                    except OSError:
+                        pass
+                    _watch_log("watch stop request consumed at %s" % _local_iso())
+                    break
+                cycle += 1
+                payload = _watch_cycle_guarded(args, cycle)
+                if payload is None:
+                    time.sleep(max(5.0, interval))
+                    continue
+                _watch_log("[%s] cycle #%d events=%d workspaces=%d errors=%d"
+                           % (str(payload["at"])[11:19], cycle, len(payload["events"]),
+                              payload["workspaces"], len(payload["errors"])))
                 time.sleep(max(5.0, interval))
-                continue
-            _print_watch(payload, args)
-            _watch_log("[%s] cycle #%d events=%d workspaces=%d errors=%d"
-                       % (str(payload["at"])[11:19], cycle, len(payload["events"]),
-                          payload["workspaces"], len(payload["errors"])))
-            time.sleep(max(5.0, interval))
+            except KeyboardInterrupt:
+                raise
+            except (SystemExit, Exception) as error:  # noqa: BLE001 - loop bookkeeping is not fatal
+                _record_watch_crash(cycle, error)
+                time.sleep(max(5.0, interval))
     except KeyboardInterrupt:
-        print("watch: stopped", flush=True)
+        _watch_console("watch: stopped")
     finally:
-        _remove_watch_lock(lock_path, os.getpid())
+        try:
+            _remove_watch_lock(lock_path, os.getpid())
+        except Exception:  # noqa: BLE001 - cleanup must not hide the stop log
+            pass
         try:
             os.unlink(pid_path)
         except OSError:
@@ -8566,7 +10982,10 @@ def main():
         help="deliver a message: native DSH steer into the running turn, relay queue as fallback",
     )
     send.add_argument("target")
-    send.add_argument("text", nargs=argparse.REMAINDER)
+    # `--queue` must be parsed even when it follows the text (the old
+    # argparse.REMAINDER swallowed it into the message). Text starting with `-`
+    # still works after a bare `--`.
+    send.add_argument("text", nargs="+")
     send.add_argument(
         "--queue",
         action="store_true",
@@ -8576,7 +10995,11 @@ def main():
     log = sub.add_parser("log", help="tail the relay log")
     log.add_argument("-n", "--lines", type=int, default=20)
     log.set_defaults(func=command_log)
-    sub.add_parser("targets", help="print the alias table").set_defaults(func=command_targets)
+    targets = sub.add_parser("targets", help="print the alias table, or --check the commander route")
+    targets.add_argument("--check", action="store_true",
+                         help="verify lead/commander aliases match state.commanderSessionId (exit 2 on drift)")
+    targets.add_argument("--json", action="store_true", help="machine-readable output with --check")
+    targets.set_defaults(func=command_targets)
     reg = sub.add_parser("register", help="register an existing session id under an alias")
     reg.add_argument("alias")
     reg.add_argument("session_id")
@@ -8662,8 +11085,22 @@ def main():
     archive.add_argument("--task", required=True, help="task id, e.g. T07")
     archive.add_argument("--restore", action="store_true",
                          help="clear archivedAt and bring the card back to the default list")
+    archive.add_argument("--user-confirmed", dest="user_confirmed", action="store_true",
+                         help="the user explicitly OK'd archiving: stamp userConfirmedAt in the same write")
+    archive.add_argument("--force", action="store_true",
+                         help="archive without confirmation as an explicit exception (requires --reason)")
+    archive.add_argument("--reason",
+                         help="why --force is justified (appended to archive-overrides.jsonl)")
     archive.add_argument("--json", action="store_true", help="machine-readable output")
     archive.set_defaults(func=command_archive)
+    confirm = sub.add_parser(
+        "confirm",
+        help="stamp the user's explicit OK (userConfirmedAt) on one card; required before archive",
+    )
+    confirm.add_argument("--task", required=True, help="task id, e.g. T07")
+    confirm.add_argument("--note", help="what the user confirmed (stored on the card)")
+    confirm.add_argument("--json", action="store_true", help="machine-readable output")
+    confirm.set_defaults(func=command_confirm)
     gc = sub.add_parser(
         "gc",
         help="lifecycle cleanup: archive passed cards older than the window (dry-run by default)",
@@ -8672,7 +11109,7 @@ def main():
     gc_mode.add_argument("--dry-run", dest="dry_run", action="store_true",
                          help="list what would change without writing (default)")
     gc_mode.add_argument("--apply", action="store_true",
-                         help="write the planned archivedAt marks under state.lock")
+                         help="write the planned archivedAt/stale marks under state.lock")
     gc.add_argument("--archive-hours", dest="archive_hours", type=float, metavar="H",
                     help="archive passed cards older than H hours (default 24 / FLEET_ARCHIVE_HOURS)")
     gc.add_argument("--task", action="append", metavar="T07",
@@ -8747,10 +11184,54 @@ def main():
     next_command.set_defaults(func=command_next)
     brief = sub.add_parser(
         "brief",
-        help="接班简报（≤1200 字，可直接作为新总监工会话首条消息）",
+        help="接班简报（≤2000 字，可直接作为新总监工会话首条消息）",
     )
     brief.add_argument("--json", action="store_true", help="machine-readable output")
     brief.set_defaults(func=command_brief)
+    req = sub.add_parser(
+        "req",
+        help="用户要求台账：add / list / confirm / landed / audit（T217，防规则只停留在对话里）",
+    )
+    req.set_defaults(func=command_req)
+    req_sub = req.add_subparsers(dest="req_action")
+    req_add = req_sub.add_parser("add", help="登记一条用户要求（先建条目，再开卡派活）")
+    req_add.add_argument("--quote", required=True, metavar="TEXT",
+                         help="用户原话摘录（≤%d 字）" % REQ_QUOTE_LIMIT)
+    req_add.add_argument("--requirement", required=True, metavar="TEXT",
+                         help="一句可验收的要求（≤%d 字）" % REQ_TEXT_LIMIT)
+    req_add.add_argument("--card", metavar="Txxx", help="关联卡片 id")
+    req_add.add_argument("--status", metavar="pending|landed|blocked",
+                         help="初始状态（默认 pending；中文写法也认）")
+    req_add.add_argument("--evidence", action="append", metavar="PATH",
+                         help="evidence 路径（可重复）")
+    req_add.add_argument("--json", action="store_true", help="machine-readable output")
+    req_add.set_defaults(func=command_req_add)
+    req_list = req_sub.add_parser("list", help="列出台账（--pending 只列未落地）")
+    req_list.add_argument("--pending", action="store_true", help="只列未落地（pending/blocked）")
+    req_list.add_argument("--status", metavar="pending|landed|blocked", help="只看某个状态")
+    req_list.add_argument("--json", action="store_true", help="machine-readable output")
+    req_list.set_defaults(func=command_req_list)
+    req_confirm = req_sub.add_parser("confirm", help="标记该要求已被用户确认")
+    req_confirm.add_argument("--id", required=True, metavar="R01")
+    req_confirm.add_argument("--json", action="store_true", help="machine-readable output")
+    req_confirm.set_defaults(func=command_req_confirm)
+    req_landed = req_sub.add_parser("landed", help="标记已落地（必须带 evidence）")
+    req_landed.add_argument("--id", required=True, metavar="R01")
+    req_landed.add_argument("--evidence", action="append", metavar="PATH",
+                            help="落地证据路径（必填，可重复）")
+    req_landed.add_argument("--json", action="store_true", help="machine-readable output")
+    req_landed.set_defaults(func=command_req_landed)
+    req_status = req_sub.add_parser("status", help="改状态（pending/landed/blocked；landed 只给证据用 landed）")
+    req_status.add_argument("--id", required=True, metavar="R01")
+    req_status.add_argument("--status", required=True, metavar="pending|landed|blocked")
+    req_status.add_argument("--json", action="store_true", help="machine-readable output")
+    req_status.set_defaults(func=command_req_status)
+    req_audit = req_sub.add_parser(
+        "audit",
+        help="审计：未落地 / 已落地但未经用户确认 / 已落地无 evidence",
+    )
+    req_audit.add_argument("--json", action="store_true", help="machine-readable output")
+    req_audit.set_defaults(func=command_req_audit)
     parse = sub.add_parser(
         "parse-reports",
         help="scan session logs and upsert report blocks into state.json",
@@ -8777,7 +11258,7 @@ def main():
 
     inbox = sub.add_parser(
         "inbox",
-        help="list items that need a human: review rework/verify, failed pipeline, silent worker, deploy awaiting acceptance",
+        help="list items that need a human: AICR rework/verify, failed pipeline, silent worker, deploy awaiting acceptance",
     )
     inbox.add_argument("--json", action="store_true", help="machine-readable output")
     inbox.add_argument("--notify", nargs="?", const="lead", default=None,
@@ -8835,12 +11316,15 @@ def main():
     ls.set_defaults(func=command_ls)
     review_cmd = sub.add_parser(
         "review",
-        help="本地 review 门禁包装：调用配置的 review.py --prelint，退出码 0/2/1/3 原样透传",
+        help="本地 review 门禁包装：默认 --prelint --gates --gates-enforce（与 CI 对齐，会显著变慢）；退出码 0/2/1/3 原样透传",
     )
     review_cmd.add_argument("--repo", default=".", help="仓库路径（默认当前目录）")
     review_cmd.add_argument("--since", metavar="SHA", help="只审该 commit 之后的增量（与 --base 互斥）")
     review_cmd.add_argument("--base", metavar="SHA|auto",
                             help="基线：auto=整 MR merge-base（首轮全量）；与 --since 互斥")
+    review_cmd.add_argument("--no-gates", dest="no_gates", action="store_true",
+                            help="显式跳过 CI 同款门禁（--gates/--gates-enforce）；仅用于本地预览/排障，"
+                                 "结果不能代表 CI 放行")
     review_cmd.add_argument("--task", metavar="T07",
                             help="把报告目录作为 evidence 附到这张已有卡（不改卡状态）")
     review_cmd.add_argument("--timeout-min", dest="timeout_min", type=float,
@@ -8848,11 +11332,48 @@ def main():
                             help="单次 review 超时分钟（默认 %d）" % int(REVIEW_TIMEOUT_MIN_DEFAULT))
     review_cmd.add_argument("--json", action="store_true", help="machine-readable output")
     review_cmd.set_defaults(func=command_review)
+    preflight_cmd = sub.add_parser(
+        "preflight",
+        help="推送前硬前置检查：非 Go 仓库 skipped（exit 0）；Go 仓库依次跑 go build ./...、"
+             "go vet ./...、golangci-lint --new-from-rev=<base>，全过 0 / 有违规 2 / 环境问题 3",
+    )
+    preflight_cmd.add_argument("--repo", default=".", help="仓库路径（默认当前目录）")
+    preflight_cmd.add_argument("--base", metavar="REF",
+                               help="基线（默认依次尝试 origin/dev、origin/main、origin/master "
+                                    "的 merge-base）")
+    preflight_cmd.add_argument("--timeout-min", dest="timeout_min", type=float,
+                               default=None, metavar="N",
+                               help="单条命令超时分钟（默认 %.0f；可用 %s 覆盖）"
+                                    % (PREFLIGHT_TIMEOUT_MIN_DEFAULT, PREFLIGHT_ENV_TIMEOUT))
+    preflight_cmd.add_argument("--json", action="store_true", help="machine-readable output")
+    preflight_cmd.set_defaults(func=command_preflight)
+    push_cmd = sub.add_parser(
+        "push",
+        help="硬门禁推送：先跑 preflight（Go 仓库的 build/vet/golangci-lint），再要求当前 head "
+             "有 local-review 的 approve 产物；任一不过拒绝（exit 2/3）",
+    )
+    push_cmd.add_argument("--repo", default=".", help="仓库路径（默认当前目录）")
+    push_cmd.add_argument("--remote", default="origin", help="远端名（默认 origin）")
+    push_cmd.add_argument("--branch", help="要推的分支（默认按 git push 的当前分支行为）")
+    push_cmd.add_argument("--force-with-lease", dest="force_with_lease", action="store_true",
+                          help="透传 git push --force-with-lease")
+    push_cmd.add_argument("--no-review-gate", dest="no_review_gate", action="store_true",
+                        help="跳过本地 review 产物门禁（本地 review 非必需时使用）；"
+                             "不跳过 preflight")
+    push_cmd.add_argument("--no-preflight", dest="no_preflight", action="store_true",
+                          help="显式跳过推前 build/vet/golangci-lint 检查：stderr 醒目标注并把"
+                               "豁免写进推送日志；不跳过 review 门禁")
+    push_cmd.add_argument("--dry-run", dest="dry_run", action="store_true",
+                          help="只过门禁并打印将执行的 git push，不实际推送")
+    push_cmd.add_argument("--json", action="store_true", help="machine-readable output")
+    push_cmd.set_defaults(func=command_push)
     watch = sub.add_parser(
         "watch",
-        help="board watcher: GitLab facts -> change events, worker silence (guarded), deploy news",
+        help="board watcher: state-change/N-minute heartbeats, GitLab facts, worker silence, deploy news",
     )
     watch.add_argument("--once", action="store_true", help="run one cycle and exit")
+    watch.add_argument("--force", action="store_true",
+                       help="接管活着的 legacy watch.lock（确认旧实例已停）")
     watch.add_argument("--interval", type=float, default=WATCH_INTERVAL_DEFAULT, metavar="N",
                        help="seconds between cycles in resident mode (default %d)"
                             % int(WATCH_INTERVAL_DEFAULT))
@@ -8860,9 +11381,11 @@ def main():
                        help="explicit object to watch, e.g. mr=<project>!<iid> (repeatable; "
                             "default: every MR in state\\fleet_watch\\targets.json)")
     watch.add_argument("--notify", nargs="?", const="lead", default=None, metavar="ALIAS",
-                       help="wake this alias with the events (bare --notify means lead)")
+                       help="wake this alias for watch events and as heartbeat fallback "
+                            "(bare --notify means lead); per-workspace notify wins")
     watch.add_argument("--dry-run", dest="dry_run", action="store_true",
-                       help="do not queue notifications (event cursors are still updated)")
+                       help="do not queue notifications or advance the heartbeat ledger "
+                            "(event cursors are still updated)")
     watch.add_argument("--stale-minutes", dest="stale_minutes", type=float, metavar="M",
                        help="worker silence threshold (default: targets.json stale_minutes)")
     watch.add_argument("--json", action="store_true", help="machine-readable output")

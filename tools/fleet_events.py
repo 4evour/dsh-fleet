@@ -77,6 +77,7 @@ def diff_facts(state: dict, facts: dict, replay: bool = False) -> list[dict]:
             verdict = facts.get("verdict") or {}
             reviewed = str(current.get("verdict_head") or "")[:8] or "-"
             reviewed_raw = str(verdict.get("head_sha") or "")
+            # 评审结论只能算在它实际审查的那个 head 上；旧 head 的结论不得压到新提交。
             stale = (bool(reviewed_raw) and bool(head)
                      and not head.startswith(reviewed_raw[:8])
                      and not reviewed_raw.startswith(head[:8]))
