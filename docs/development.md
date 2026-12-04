@@ -269,8 +269,8 @@ Never commit or paste into an issue/PR:
 - real DSH session UUIDs or worker session IDs;
 - real `targets.json`, `state.json`, event ledgers, logs, or `*.jsonl` files;
 - internal hostnames, domains, IP addresses, VPN names, or internal GitLab/GitHub URLs;
-- real local repository paths (`C:\...`, `/Users/...`), real usernames, real project IDs,
-  requirement IDs, or MR numbers;
+- real local repository paths (absolute paths under a user's home directory or a Windows
+  drive), real usernames, real project IDs, requirement IDs, or MR numbers;
 - screenshots that show any of the above.
 
 Use synthetic placeholders only. The example files show the accepted style. If a credential
