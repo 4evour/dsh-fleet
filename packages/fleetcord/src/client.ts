@@ -791,16 +791,24 @@ function escapeHtml(value: string): string {
 function safeHref(value: string): string {
   const url = value.trim()
   if (/^(?:https?:|mailto:)/i.test(url)) return url
-  if (isAbsolutePath(url) || /^\.{1,2}[\\/]/.test(url)) return url
+  if (isAbsolutePath(url) || looksLikeFilePath(url)) return url
   return ''
 }
 
+/** Relative link target resolved against the previewed file's directory. */
+function previewHref(href: string, baseDir: string): string {
+  if (baseDir === '' || /^[a-z][a-z0-9+.-]*:/i.test(href) || isAbsolutePath(href)) return href
+  return joinFilePath(baseDir, href)
+}
+
 /** Inline markdown: links, inline code, bold, italic. Raw HTML stays escaped. */
-function inlineMarkdown(text: string): string {
+function inlineMarkdown(text: string, baseDir = ''): string {
   let out = escapeHtml(text)
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match: string, label: string, href: string) => {
     const safe = safeHref(href)
-    return safe === '' ? match : '<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' + label + '</a>'
+    if (safe === '') return match
+    const target = previewHref(safe, baseDir)
+    return '<a href="' + target + '" target="_blank" rel="noopener noreferrer">' + label + '</a>'
   })
   out = out.replace(/`([^`]+)`/g, '<code>$1</code>')
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
@@ -813,7 +821,9 @@ function inlineMarkdown(text: string): string {
  * Supports headings, fenced code, lists, quotes, rules, links and emphasis.
  * Raw HTML is escaped first, so a local file cannot inject markup into the panel.
  */
-function renderMarkdown(source: string): string {
+function renderMarkdown(source: string, basePath = ''): string {
+  const baseDir = basePath === '' ? '' : fileDirname(basePath)
+  const inline = (value: string): string => inlineMarkdown(value, baseDir)
   const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n')
   const out: string[] = []
   let paragraph: string[] = []
@@ -823,18 +833,18 @@ function renderMarkdown(source: string): string {
 
   const flushParagraph = (): void => {
     if (paragraph.length === 0) return
-    out.push('<p>' + paragraph.map((line) => inlineMarkdown(line)).join('<br>') + '</p>')
+    out.push('<p>' + paragraph.map((line) => inline(line)).join('<br>') + '</p>')
     paragraph = []
   }
   const flushList = (): void => {
     if (list === null) return
-    const items = list.items.map((item) => '<li>' + inlineMarkdown(item) + '</li>').join('')
+    const items = list.items.map((item) => '<li>' + inline(item) + '</li>').join('')
     out.push('<' + list.tag + '>' + items + '</' + list.tag + '>')
     list = null
   }
   const flushQuote = (): void => {
     if (quote.length === 0) return
-    out.push('<blockquote>' + quote.map((line) => inlineMarkdown(line)).join('<br>') + '</blockquote>')
+    out.push('<blockquote>' + quote.map((line) => inline(line)).join('<br>') + '</blockquote>')
     quote = []
   }
   const flushAll = (): void => { flushParagraph(); flushList(); flushQuote() }
@@ -864,7 +874,7 @@ function renderMarkdown(source: string): string {
     if (heading !== null) {
       flushAll()
       const level = heading[1].length
-      out.push('<h' + level + '>' + inlineMarkdown(heading[2]) + '</h' + level + '>')
+      out.push('<h' + level + '>' + inline(heading[2]) + '</h' + level + '>')
       continue
     }
     if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
@@ -969,8 +979,38 @@ function openFleetPreview(path: string, show: (preview: FleetPreview) => void): 
 /** Whether a raw value looks like a file path the panel can preview. */
 function looksLikeFilePath(value: string): boolean {
   if (value === '' || value.length > 300 || /[\r\n]/.test(value)) return false
+  if (isAbsolutePath(value)) return true
   const base = value.split('/').pop() ?? value
-  return isAbsolutePath(value) || (/[\\/]/.test(value) && LOCAL_FILE_EXT.test(base))
+  // A bare sibling link (`change-flow.md`, `./x.md`) is still a file link; the
+  // host Markdown renderer uses that spelling for same-directory documents.
+  return LOCAL_FILE_EXT.test(base)
+}
+
+/** `/repo/docs` + `../spec/x.md` -> `/repo/spec/x.md`; separators normalized to `/`. */
+function joinFilePath(baseDir: string, relative: string): string {
+  const base = baseDir.replace(/\\/g, '/').replace(/\/+$/, '')
+  const segments = (base + '/' + relative.replace(/\\/g, '/')).split('/')
+  const out: string[] = []
+  for (const segment of segments) {
+    if (segment === '') {
+      if (out.length === 0) out.push('')
+      continue
+    }
+    if (segment === '.') continue
+    if (segment === '..') {
+      if (out.length > 1 || (out.length === 1 && out[0] !== '')) out.pop()
+      continue
+    }
+    out.push(segment)
+  }
+  return out.join('/')
+}
+
+/** Directory part of an absolute `/`-separated path ('' when there is none). */
+function fileDirname(path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  const index = normalized.lastIndexOf('/')
+  return index <= 0 ? '' : normalized.slice(0, index)
 }
 
 /** `@docs/a.md`, `@"docs/a b.md"`, `docs/a.md:12` -> `docs/a.md`. */
@@ -1825,7 +1865,7 @@ function PreviewDrawer(props: { preview: FleetPreview; onClose: () => void }): u
     : preview.kind === 'text'
       ? h('pre', { className: 'fleet-preview-text' }, preview.text)
       : preview.kind === 'markdown'
-        ? h('div', { className: 'fleet-preview-md', dangerouslySetInnerHTML: { __html: renderMarkdown(preview.text ?? '') } })
+        ? h('div', { className: 'fleet-preview-md', dangerouslySetInnerHTML: { __html: renderMarkdown(preview.text ?? '', preview.path) } })
         : h('div', { className: 'fleet-preview-msg' }, [
           h('div', { key: 'm' }, message),
           preview.kind === 'loading' ? null : h('div', { key: 'h', style: { marginTop: 8 } },
@@ -2582,6 +2622,8 @@ exports.__internals = {
   clickSessionId,
   decodeReferenceLabel,
   looksLikeFilePath,
+  joinFilePath,
+  fileDirname,
   renderMarkdown,
   inlineMarkdown,
 }

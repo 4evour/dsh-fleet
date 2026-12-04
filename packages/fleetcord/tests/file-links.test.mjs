@@ -49,7 +49,7 @@ function loadClient() {
 }
 
 const { exports: client } = loadClient()
-const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview } = client.__internals
+const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname } = client.__internals
 
 /** One click target with a link/chip element and an optional session seat. */
 function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor' }) {
@@ -191,12 +191,43 @@ test('decodeReferenceLabel accepts references and strips host location suffixes'
   assert.equal(decodeReferenceLabel(''), '')
 })
 
-test('looksLikeFilePath only accepts path-shaped values', () => {
+test('looksLikeFilePath accepts bare filenames but not prose', () => {
   assert.equal(looksLikeFilePath('docs/report.md'), true)
   assert.equal(looksLikeFilePath('D:/repo/docs/report.md'), true)
-  assert.equal(looksLikeFilePath('report.md'), false)
+  assert.equal(looksLikeFilePath('report.md'), true)
+  assert.equal(looksLikeFilePath('change-flow.md'), true)
   assert.equal(looksLikeFilePath('复制完整路径'), false)
+  assert.equal(looksLikeFilePath('not a path'), false)
   assert.equal(looksLikeFilePath(''), false)
+})
+
+test('bare sibling file links are still intercepted (host Markdown spelling)', () => {
+  const opened = []
+  const took = fileLinkClick(fakeTarget({ path: 'change-flow.md' }), {
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, true)
+  assert.equal(opened.length, 1)
+  assert.ok(opened[0].endsWith('change-flow.md'))
+})
+
+test('joinFilePath normalizes dot segments for posix and Windows paths', () => {
+  assert.equal(joinFilePath('/repo/docs', 'change-flow.md'), '/repo/docs/change-flow.md')
+  assert.equal(joinFilePath('/repo/docs', '../spec/x.md'), '/repo/spec/x.md')
+  assert.equal(joinFilePath('D:/repo/docs', './a/../b.md'), 'D:/repo/docs/b.md')
+  assert.equal(fileDirname('/repo/docs/development.md'), '/repo/docs')
+  assert.equal(fileDirname('D:/repo/a.md'), 'D:/repo')
+  assert.equal(fileDirname('a.md'), '')
+})
+
+test('relative links in a previewed Markdown resolve against that file directory', () => {
+  const html = renderMarkdown(
+    '[同目录](change-flow.md)\n\n[上级](../spec/x.md)\n\n[外链](https://example.com/a.md)',
+    '/repo/docs/development.md',
+  )
+  assert.match(html, /href="\/repo\/docs\/change-flow.md"/)
+  assert.match(html, /href="\/repo\/spec\/x.md"/)
+  assert.match(html, /href="https:\/\/example.com\/a.md"/)
 })
 
 test('openFleetPreview renders markdown for .md files', async () => {
