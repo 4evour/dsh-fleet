@@ -180,6 +180,25 @@ the maintainer decides who merges.
 | ③ | `examples/targets.example.json` or `tools/fleet_targets.py` | Re-run `init` locally or merge the new defaults into the local `state/fleet_watch/targets.json`; confirm the watcher reads it. | `validate --strict` output and `watch --once --json` workspace count. |
 | ④ | Webhook / external review bot wiring | Deploy the service or update the webhook, then send one real callback. | Callback log or delivery record. |
 
+**Fleet panel document links (T229).** Clicking `state/**/*.md` or `docs/*.md` inside the
+Fleet panel used to end in the host error `sidebarRight: no session surface is mounted`:
+Fleet is a main panel, so the host right sidebar has no on-screen session and its
+`openResource()` throws before any preview opens. The client now checks
+`sidebarRight.screen()` at click time:
+
+- a surface mounted for the clicked session → the click is not intercepted; the host's
+  native preview keeps its behavior;
+- no surface (the normal main-panel layout, including single-column windows) → Fleet opens
+  its own preview drawer through `GET /api/file?path=…`: Markdown is rendered, images are
+  inlined, and other types get a file-route link plus 「复制路径」 for the absolute path.
+
+This lives in `packages/fleetcord/src/client.ts` and the committed `client/client.js`.
+After changing it run `node packages/fleetcord/scripts/build.mjs --sync`, then **fully quit
+and restart DSH**: a page refresh only helps when the host re-reads the bundle from disk,
+and never for the profile's copied `node_modules/fleetcord`. Verify by clicking one
+`docs/*.md` link inside the panel after the restart — the drawer must appear, and the
+`no session surface` dialog must not.
+
 Docs-, test-, and comment-only changes still need all four boxes answered; mark them
 "not applicable" and say why. `init` refuses to overwrite an existing local registry; use
 `--force` only when a reset is intended.

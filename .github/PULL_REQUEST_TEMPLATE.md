@@ -48,6 +48,7 @@ Sanitization scan result:
 
 - [ ] 涉及 —— 已跑 `node packages/fleetcord/scripts/build.mjs --check`；已 `--sync` 重建 bundle；已完全退出并重启 DSH
 - [ ] 不涉及
+- [ ] 涉及 Fleet 面板文档预览 —— 重启后点一条 `docs/*.md` / `state/**/*.md`，面板内出现预览抽屉（Markdown 已渲染），不再弹 `sidebarRight: no session surface`
 
 证据（`--check` 输出 / 重建步骤 / 重启后面板）：
 
