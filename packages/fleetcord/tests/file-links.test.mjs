@@ -80,12 +80,6 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
     getAttribute: () => null,
     closest: () => null,
   }
-  const holder = {
-    textContent: '',
-    parentElement: null,
-    getAttribute: (name) => (name === 'data-file-path' ? path : null),
-    closest: () => null,
-  }
   const target = {
     textContent: path,
     parentElement: null,
@@ -95,7 +89,6 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
       if (selector === '[data-conversation-session]') return sessionSeat
       if (selector === 'a[href]') return kind === 'anchor' ? anchor : null
       if (selector === 'code') return null
-      if (selector === '[data-file-path], [data-path], [data-resource-path]') return kind === 'attribute' ? holder : null
       if (selector === 'button, [role="button"], [role="link"]') {
         if (kind === 'chip') return chip
         if (kind === 'rolecard') return card
@@ -170,18 +163,34 @@ test('clicks outside the Fleet panel are never intercepted', () => {
   assert.deepEqual(opened, [])
 })
 
-test('file chips and data-path elements resolve through attributes, not labels', () => {
+test('file chips resolve through their title, not their short label', () => {
   const fromChip = []
   fileLinkClick(fakeTarget({ path: '@D:/repo/state/report.md', kind: 'chip' }), {
     openPreview: (path) => fromChip.push(path),
   })
   assert.deepEqual(fromChip, ['D:/repo/state/report.md'])
+})
 
-  const fromAttribute = []
-  fileLinkClick(fakeTarget({ path: 'D:/repo/docs/spec.md', kind: 'attribute' }), {
-    openPreview: (path) => fromAttribute.push(path),
+test('the optional sidebar lookup never runs for a non-file click', () => {
+  let looked = 0
+  const took = fileLinkClick(fakeTarget({ path: 'not a path' }), {
+    readSidebarRight: () => { looked += 1; return undefined },
+    openPreview: () => {},
   })
-  assert.deepEqual(fromAttribute, ['D:/repo/docs/spec.md'])
+  assert.equal(took, false)
+  assert.equal(looked, 0)
+})
+
+test('a Cordis-like context that throws on direct service access still yields the service', () => {
+  const service = { screen: () => undefined }
+  const ctx = Object.defineProperty({ get: () => service }, 'sidebarRight', {
+    get() { throw new Error('service is not injected') },
+  })
+  assert.equal(client.__internals.sidebarRightService(ctx), service)
+  const throwing = Object.defineProperty({}, 'sidebarRight', {
+    get() { throw new Error('service is not injected') },
+  })
+  assert.equal(client.__internals.sidebarRightService(throwing), undefined)
 })
 
 test('a composite role=button task card is not mistaken for a file link', () => {

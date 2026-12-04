@@ -920,14 +920,8 @@ function clickPath(raw, sessionId) {
         return '';
     return absoluteLinkPath(raw, sessionCwd(sessionId));
 }
-const PATH_ATTRIBUTES = ['data-file-path', 'data-path', 'data-resource-path'];
 /** Raw path carried by a file chip / path-looking element, or ''. */
 function rawPathFromElement(element, options = {}) {
-    for (const name of PATH_ATTRIBUTES) {
-        const value = (element.getAttribute(name) ?? '').trim();
-        if (looksLikeFilePath(value))
-            return value;
-    }
     // File-reference chips render only a short label; the raw reference lives in
     // `title` (e.g. `@state/report.md`), so read it before the visible text.
     const title = decodeReferenceLabel(element.getAttribute('title') ?? '');
@@ -985,12 +979,6 @@ function clickFilePath(target) {
         if (path !== '')
             return path;
     }
-    const holder = target.closest('[data-file-path], [data-path], [data-resource-path]');
-    if (holder !== null) {
-        const path = elementFilePath(holder, sessionId);
-        if (path !== '')
-            return path;
-    }
     const interactive = target.closest('button, [role="button"], [role="link"]');
     if (interactive !== null) {
         // Only a real <button> may be identified by its label; a composite
@@ -1005,12 +993,19 @@ function clickFilePath(target) {
 function sidebarRightService(ctx) {
     if (ctx === undefined)
         return undefined;
-    const direct = ctx.sidebarRight;
-    if (direct !== undefined)
-        return direct;
+    // Cordis throws when a non-injected service property is read, so try the
+    // inject-free lookup first and contain the direct-property face.
     try {
         const looked = ctx.get?.('sidebarRight');
-        return looked !== null && typeof looked === 'object' ? looked : undefined;
+        if (looked !== null && typeof looked === 'object')
+            return looked;
+    }
+    catch {
+        /* the service is optional; fall through to the property face */
+    }
+    try {
+        const direct = ctx.sidebarRight;
+        return direct !== null && typeof direct === 'object' ? direct : undefined;
     }
     catch {
         return undefined;
@@ -1046,13 +1041,15 @@ function hasSidebarSurface(sidebarRight, sessionId) {
 /**
  * Resolve one click: true when the fallback owns it (and the caller must stop
  * the host handler), false when the host surface will serve it or it is not a
- * file click at all.
+ * file click at all. The optional host lookup runs only after the target is
+ * known to be a file link, so unrelated clicks never touch the service.
  */
 function fileLinkClick(target, options = {}) {
     const path = clickFilePath(target);
     if (path === '')
         return false;
-    if (hasSidebarSurface(options.sidebarRight, clickSessionId(target)))
+    const sidebarRight = options.readSidebarRight === undefined ? options.sidebarRight : options.readSidebarRight();
+    if (hasSidebarSurface(sidebarRight, clickSessionId(target)))
         return false;
     if (options.openPreview !== undefined)
         options.openPreview(path);
@@ -1072,7 +1069,7 @@ function installFileLinkFallback(readSidebarRight, readPreviewOpener = () => pre
             return;
         // Window capture runs before the host's document/React listeners, so the
         // host never reaches `sidebarRight` (and never shows its raw error) first.
-        if (!fileLinkClick(target, { sidebarRight: readSidebarRight(), openPreview }))
+        if (!fileLinkClick(target, { readSidebarRight, openPreview }))
             return;
         event.preventDefault();
         event.stopPropagation();
