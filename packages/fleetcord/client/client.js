@@ -635,7 +635,11 @@ function escapeHtml(value) {
 }
 /** Only http(s), mailto and file-like paths become anchors in the preview. */
 function safeHref(value) {
-    const url = value.trim();
+    let url = value.trim();
+    // A heading fragment on a file link still targets the same document.
+    const hash = url.indexOf('#');
+    if (hash > 0 && looksLikeFilePath(url.slice(0, hash)))
+        url = url.slice(0, hash);
     if (/^(?:https?:|mailto:)/i.test(url))
         return url;
     // A Windows drive path (`D:/x.md`) is absolute, not a scheme; every other
@@ -880,6 +884,10 @@ function decodeReferenceLabel(raw) {
         // Host-style line suffixes: `path:12`, `path:12:5`, `path#L12`, `path#L12-L20`.
         value = value.replace(/#L\d+(?:-L\d+)?$/i, '').replace(/:(\d+)(?::\d+|-(\d+))?$/, '');
     }
+    // A heading fragment (`docs/a.md#workflow`) still names the same document.
+    const hash = value.indexOf('#');
+    if (hash > 0 && looksLikeFilePath(value.slice(0, hash)))
+        value = value.slice(0, hash);
     return value;
 }
 function clickSessionId(target) {
@@ -900,7 +908,7 @@ function clickPath(raw, sessionId) {
 }
 const PATH_ATTRIBUTES = ['data-file-path', 'data-path', 'data-resource-path'];
 /** Raw path carried by a file chip / path-looking element, or ''. */
-function rawPathFromElement(element) {
+function rawPathFromElement(element, options = {}) {
     for (const name of PATH_ATTRIBUTES) {
         const value = (element.getAttribute(name) ?? '').trim();
         if (looksLikeFilePath(value))
@@ -911,14 +919,20 @@ function rawPathFromElement(element) {
     const title = decodeReferenceLabel(element.getAttribute('title') ?? '');
     if (looksLikeFilePath(title))
         return title;
+    if (options.allowText === false)
+        return '';
     const text = decodeReferenceLabel(element.textContent ?? '');
+    // A composite container (task card, list row) concatenates its children's
+    // text; only a single-token label can safely be read as a file name.
+    if (options.tokenOnly === true && /\s/.test(text))
+        return '';
     if (looksLikeFilePath(text))
         return text;
     return '';
 }
 /** Absolute path for a click inside a code chip / path-looking button, or ''. */
-function elementFilePath(element, sessionId) {
-    return clickPath(rawPathFromElement(element), sessionId);
+function elementFilePath(element, sessionId, options = {}) {
+    return clickPath(rawPathFromElement(element, options), sessionId);
 }
 function anchorFilePath(anchor, sessionId) {
     const href = (anchor.getAttribute('href') ?? '').trim();
@@ -964,8 +978,13 @@ function clickFilePath(target) {
             return path;
     }
     const interactive = target.closest('button, [role="button"], [role="link"]');
-    if (interactive !== null)
-        return elementFilePath(interactive, sessionId);
+    if (interactive !== null) {
+        // Only a real <button> may be identified by its label; a composite
+        // role=button container (task card, list row) is a UI target, not a file
+        // reference, and must keep its own click handler.
+        const tag = String(interactive.tagName ?? '').toLowerCase();
+        return elementFilePath(interactive, sessionId, { allowText: tag === 'button', tokenOnly: true });
+    }
     return '';
 }
 /** Host service face; Fleet does not inject it, so read it lazily and optionally. */

@@ -67,9 +67,17 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
     closest: (selector) => (selector === '[data-conversation-session]' ? sessionSeat : null),
   }
   const chip = {
+    tagName: 'BUTTON',
     textContent: path.split(/[\\/]/).pop(),
     parentElement: null,
     getAttribute: (name) => (name === 'title' ? path : null),
+    closest: () => null,
+  }
+  const card = {
+    tagName: 'DIV',
+    textContent: 'T01 修复文档预览 → 更新 docs/plan.md',
+    parentElement: null,
+    getAttribute: () => null,
     closest: () => null,
   }
   const holder = {
@@ -88,7 +96,11 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
       if (selector === 'a[href]') return kind === 'anchor' ? anchor : null
       if (selector === 'code') return null
       if (selector === '[data-file-path], [data-path], [data-resource-path]') return kind === 'attribute' ? holder : null
-      if (selector === 'button, [role="button"], [role="link"]') return kind === 'chip' ? chip : null
+      if (selector === 'button, [role="button"], [role="link"]') {
+        if (kind === 'chip') return chip
+        if (kind === 'rolecard') return card
+        return null
+      }
       return null
     },
   }
@@ -172,6 +184,26 @@ test('file chips and data-path elements resolve through attributes, not labels',
   assert.deepEqual(fromAttribute, ['D:/repo/docs/spec.md'])
 })
 
+test('a composite role=button task card is not mistaken for a file link', () => {
+  const opened = []
+  const took = fileLinkClick(fakeTarget({ path: 'T01 修复文档预览 → 更新 docs/plan.md', kind: 'rolecard' }), {
+    openPreview: (path) => opened.push(path),
+  })
+  assert.equal(took, false)
+  assert.deepEqual(opened, [])
+})
+
+test('heading-fragment document links resolve to the document itself', () => {
+  assert.equal(decodeReferenceLabel('docs/development.md#3-workflow'), 'docs/development.md')
+  const opened = []
+  fileLinkClick(fakeTarget({ path: 'D:/repo/docs/a.md#section' }), {
+    openPreview: (path) => opened.push(path),
+  })
+  assert.deepEqual(opened, ['D:/repo/docs/a.md'])
+  const html = renderMarkdown('[x](docs/a.md#section)', '/repo/readme.md')
+  assert.match(html, /href="\/repo\/docs\/a.md"/)
+})
+
 test('non-file clicks are ignored', () => {
   const opened = []
   const took = fileLinkClick(fakeTarget({ path: 'not a path' }), {
@@ -187,6 +219,7 @@ test('decodeReferenceLabel accepts references and strips host location suffixes'
   assert.equal(decodeReferenceLabel('docs/report.md:12'), 'docs/report.md')
   assert.equal(decodeReferenceLabel('docs/report.md:12:5'), 'docs/report.md')
   assert.equal(decodeReferenceLabel('docs/report.md#L12-L20'), 'docs/report.md')
+  assert.equal(decodeReferenceLabel('docs/report.md#section'), 'docs/report.md')
   assert.equal(decodeReferenceLabel('复制完整路径'), '复制完整路径')
   assert.equal(decodeReferenceLabel(''), '')
 })
