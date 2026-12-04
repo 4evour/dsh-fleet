@@ -71,7 +71,7 @@ class NotifyTestBase(unittest.TestCase):
         task = {
             "id": "T07",
             "title": "worker 汇报卡",
-            "workspace": "D:/w",
+            "workspace": "/work/w",
             "workerSessionId": WORKER,
             "reporterSessionId": COMMANDER,
             "status": "running",

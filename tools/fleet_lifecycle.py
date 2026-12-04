@@ -1,21 +1,24 @@
-"""Fleet lifecycle rules + the silent-worker net (converged scope).
+"""Fleet task views + the silent-worker net (T180, converged scope).
 
-What is left after removing the five-state lifecycle machine:
+The operator rejected the five-state lifecycle machine. What is left is small:
 
-  * `fleetd gc` — archive passed cards older than the window (the only cleanup
-    rule); a stuck-worker mark is NOT written here anymore;
+  * `fleetd ls --by-workspace` — group cards by workspace (backend / frontend /
+    Fleet itself / other), one line each: what is being done, whether it needs
+    the operator, and the last activity time;
+  * `fleetd archive` — archive or restore one card by id (`archive_done_today`
+    remains an internal helper; there is no `--done-today` CLI flag);
+  * `fleetd gc` — archive passed cards older than 24h (the only cleanup rule);
   * the silent-worker net: a worker whose turn ended is counted once per
     sweep/patrol pass; after 3 minutes and 2 consecutive sightings it is nudged
     and the lead is told.
 
-`fleetd ls` lives in `fleetd.py`; the old `archive --done-today` helper was
-unwired and removed. No `stale` state, no required-field enforcement, no
-external-object probes: cards stay writable and the sidebar only answers "what
-is running / what needs me / what is done".
+No `stale` state, no required-field enforcement, no external-object probes:
+cards stay writable and the sidebar only answers "what is running / what needs
+me / what is done".
 
-`gc` and the silence ledger are the only writers here, both under `state.lock` +
-atomic tmp+rename; `gc` only sets `archivedAt` (never deletes a card). Dry-run
-never touches `silence.json`.
+`ls` reads like a view: it never writes state. `gc` and `archive` are the only
+writers, both under `state.lock` + atomic tmp+rename, and both only set/clear
+`archivedAt` (never delete a card).
 
 Exit codes for `fleetd gc`:
   0  nothing to archive (or --apply finished everything it planned)
@@ -37,6 +40,26 @@ SILENCE_FILE = "silence.json"
 SILENCE_NOTIFY_FILE = "silence-notify.jsonl"
 SILENCE_LEDGER_TTL_SECONDS = 7 * 24 * 3600
 
+# Workspace buckets, in the order the operator listed them.
+WORKSPACE_BUCKETS = (
+    ("backend", "后端服务", ("backend",)),
+    ("frontend", "前端应用", ("frontend",)),
+    ("fleet", "Fleet 自身", ("fleetcord",)),
+    ("other", "其它", ()),
+)
+DONE_TODAY_LABEL = "今日完成"
+ARCHIVED_LABEL = "归档"
+
+# What the operator must personally move. Everything else does not need them.
+NEEDS_YOU = {
+    "verifying": "需要你 · 验收",
+    "needs_decision": "需要你 · 拍板",
+    "paused": "需要你 · 解冻",
+    "blocked": "需要你 · 解阻",
+    "failed": "需要你 · 看失败",
+}
+NOT_NEEDED = "不用"
+CWD_RE = re.compile(r'Current working directory[：:]\s*"([^"]+)"')
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +121,9 @@ def _age_minutes(task, now_ms):
     return None if stamp is None else (now_ms - stamp) / 60000.0
 
 
+def _short(text, limit):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
 
 
 def _relative(ms, now_ms):
@@ -113,47 +139,248 @@ def _relative(ms, now_ms):
     return "%dd" % round(minutes / (60 * 24))
 
 
+def _same_local_day(value, now):
+    stamp = _iso_ms(value)
+    if stamp is None:
+        return False
+    at = datetime.datetime.fromtimestamp(stamp / 1000.0)
+    return (at.year, at.month, at.day) == (now.year, now.month, now.day)
 
 
 # ---------------------------------------------------------------------------
 # Workspace: card field first, then the session's own working directory
 # ---------------------------------------------------------------------------
 
+def _session_text_head(fd, path, limit=0):
+    """Decompress a session log (optionally only its first `limit` bytes)."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read() if limit <= 0 else handle.read(limit)
+    except OSError:
+        return ""
+    frames, _consumed, _error = fd._decompress_frames(data)
+    return b"".join(frame[2] for frame in frames).decode("utf-8", "replace")
 
 
+def session_cwd(fd, session_id, index=None):
+    """The session's real working directory, read from its first system message."""
+    if not isinstance(session_id, str) or session_id.strip() == "":
+        return None
+    index = fd.session_file_index() if index is None else index
+    path = index.get(fd.session_key(session_id))
+    if path is None:
+        return None
+    text = _session_text_head(fd, path)
+    if text == "":
+        return None
+    for line in text.splitlines():
+        if "Current working directory" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        message = (event.get("data") or {}).get("message") or {}
+        parts = message.get("content") or []
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict) or part.get("type") != "text":
+                continue
+            match = CWD_RE.search(str(part.get("text") or ""))
+            if match is not None:
+                return match.group(1).replace("\\\\", "\\")
+    return None
 
 
+def derive_workspace(fd, session_id, index=None):
+    """Best-effort workspace for a card that has none (worker first, caller decides)."""
+    return session_cwd(fd, session_id, index=index) or ""
 
 
+def workspace_bucket(workspace):
+    """Map one workspace path onto the operator's four buckets."""
+    text = str(workspace or "").lower()
+    for key, _label, needles in WORKSPACE_BUCKETS:
+        if any(needle in text for needle in needles):
+            return key
+    return "other"
 
 
+def bucket_label(key):
+    for candidate, label, _needles in WORKSPACE_BUCKETS:
+        if candidate == key:
+            return label
+    return "其它"
 
 
 # ---------------------------------------------------------------------------
 # The `ls` view
 # ---------------------------------------------------------------------------
 
+def card_doing(task):
+    """One sentence: what this card is doing / what happens next."""
+    for field in ("next_action", "note"):
+        value = task.get(field)
+        if isinstance(value, str):
+            for line in value.splitlines():
+                line = line.strip().lstrip("#-* ").strip()
+                if line:
+                    return _short(line, 64)
+    return _short(task.get("title") or task.get("id") or "-", 64)
 
 
+def card_needs_you(task):
+    status = str(task.get("status") or "")
+    return NEEDS_YOU.get(status, NOT_NEEDED)
 
 
+def _card_view(task, workspace, now_ms):
+    return {
+        "taskId": str(task.get("id", "")).upper(),
+        "title": task.get("title") or "",
+        "status": str(task.get("status") or ""),
+        "workspace": workspace or "",
+        "bucket": workspace_bucket(workspace),
+        "doing": card_doing(task),
+        "needsYou": card_needs_you(task),
+        "doesNeedYou": card_needs_you(task) != NOT_NEEDED,
+        "owner": task.get("owner") or "",
+        "lastActivityAt": task.get("lastActivityAt") or task.get("updatedAt") or task.get("reportedAt") or "",
+        "age": _relative(_updated_ms(task), now_ms),
+        "archivedAt": task.get("archivedAt") or "",
+        "updatedAt": task.get("updatedAt") or "",
+    }
 
 
+def is_card_archived(task, hours, now):
+    """Explicit archive mark, or a passed card older than the window."""
+    if isinstance(task.get("archivedAt"), str) and task["archivedAt"] != "":
+        return True
+    if str(task.get("status") or "") != "passed":
+        return False
+    age = _age_minutes(task, int(now.timestamp() * 1000))
+    return age is not None and age >= hours * 60.0
 
 
+def build_workspace_view(fd, state, now=None, archive_hours_value=None, index=None,
+                         derive=True, task_filter=None):
+    """Group every card into backend / frontend / fleet / other + doneToday + archived."""
+    now = now or datetime.datetime.now().astimezone()
+    now_ms = int(now.timestamp() * 1000)
+    hours = archive_hours(archive_hours_value)
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+    groups = {key: [] for key, _label, _needles in WORKSPACE_BUCKETS}
+    done_today = []
+    archived = []
+    cwd_cache = {}
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("id", "")).upper()
+        if task_filter and task_id not in task_filter:
+            continue
+        if is_card_archived(task, hours, now):
+            archived.append(_card_view(task, task.get("workspace") or "", now_ms))
+            continue
+        if str(task.get("status") or "") == "passed" and _same_local_day(
+                task.get("updatedAt") or task.get("reportedAt"), now):
+            done_today.append(_card_view(task, task.get("workspace") or "", now_ms))
+            continue
+        workspace = task.get("workspace") if isinstance(task.get("workspace"), str) else ""
+        if workspace.strip() == "" and derive:
+            for session_id in (task.get("workerSessionId"), task.get("reporterSessionId")):
+                if not isinstance(session_id, str) or session_id.strip() == "":
+                    continue
+                key = fd.session_key(session_id)
+                if key not in cwd_cache:
+                    cwd_cache[key] = derive_workspace(fd, session_id, index=index)
+                workspace = cwd_cache[key]
+                if workspace:
+                    break
+        groups[workspace_bucket(workspace)].append(_card_view(task, workspace, now_ms))
+    for bucket in groups.values():
+        bucket.sort(key=lambda item: item["updatedAt"], reverse=True)
+    done_today.sort(key=lambda item: item["updatedAt"], reverse=True)
+    archived.sort(key=lambda item: item["updatedAt"], reverse=True)
+    ordered = []
+    for key, label, _needles in WORKSPACE_BUCKETS:
+        ordered.append({"key": key, "label": label, "cards": groups[key]})
+    ordered.append({"key": "doneToday", "label": DONE_TODAY_LABEL, "cards": done_today})
+    ordered.append({"key": "archived", "label": ARCHIVED_LABEL, "cards": archived})
+    return {
+        "generatedAt": now.isoformat(timespec="seconds"),
+        "archiveHours": hours,
+        "groups": ordered,
+        "counts": {group["key"]: len(group["cards"]) for group in ordered},
+    }
 
 
+def print_workspace_view(payload, expand=False, limit=0):
+    """Human view: working groups first, then the two folded buckets."""
+    for group in payload["groups"]:
+        cards = group["cards"]
+        if group["key"] in ("doneToday", "archived"):
+            if not cards:
+                continue
+            if expand:
+                print("%s · %d 张（折叠组已展开）" % (group["label"], len(cards)))
+                _print_cards(cards, limit)
+            else:
+                print("%s · %d 张（折叠；--all 展开）" % (group["label"], len(cards)))
+            print()
+            continue
+        if not cards:
+            continue
+        print("%s (%d)" % (group["label"], len(cards)))
+        _print_cards(cards, limit)
+        print()
+    counts = payload["counts"]
+    working = sum(counts.get(key, 0) for key, _l, _n in WORKSPACE_BUCKETS)
+    print("共 %d 张：进行中 %d · 今日完成 %d · 归档 %d（archive=%gh）"
+          % (working + counts.get("doneToday", 0) + counts.get("archived", 0),
+             working, counts.get("doneToday", 0), counts.get("archived", 0),
+             payload["archiveHours"]))
 
 
+def _print_cards(cards, limit=0):
+    shown = cards if not limit else cards[:limit]
+    for card in shown:
+        print("  %-6s %-12s %-64s 最后 %s"
+              % (card["taskId"], card["needsYou"], card["doing"], card["age"]))
+    if limit and len(cards) > limit:
+        print("  … 还有 %d 张（--limit 0 看全部）" % (len(cards) - limit))
 
 
+def command_ls(fd, args):
+    """`fleetd ls --by-workspace`: read-only grouped view. Exit 0 / 3 on state error."""
+    for stream in (fd.sys.stdout, fd.sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    try:
+        state = fd._decode_state(fd._read_state_bytes())
+    except fd.FleetdError as error:
+        print("ls: %s" % error, file=fd.sys.stderr)
+        return 3
+    except OSError as error:
+        print("ls: state error: %s" % error, file=fd.sys.stderr)
+        return 3
+    payload = build_workspace_view(fd, state, archive_hours_value=getattr(args, "archive_hours", None))
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=True, indent=2))
+        return 0
+    print_workspace_view(payload, expand=bool(getattr(args, "all", False)),
+                         limit=int(getattr(args, "limit", 0) or 0))
+    return 0
 
 
 # ---------------------------------------------------------------------------
-# Archive: `--done-today` and the >24h gc sweep
+# Archive: the >24h gc sweep (and the archive_done_today helper)
 # ---------------------------------------------------------------------------
 
-def _archive_entries(fd, state, entries, now_iso, lock_timeout=None):
+def _archive_entries(fd, state, entries, now_iso, lock_timeout=None, reason="gc"):
     """Set `archivedAt` on the given {taskId: expected updatedAt} map, under the lock."""
     if not entries:
         return {"archived": [], "skipped": [], "warnings": []}
@@ -179,7 +406,7 @@ def _archive_entries(fd, state, entries, now_iso, lock_timeout=None):
                     skipped.append({"taskId": task_id, "reason": "already archived"})
                     continue
                 task["archivedAt"] = now_iso
-                task["archiveReason"] = "done-today" if expected else "gc"
+                task["archiveReason"] = reason
                 fd._sync_archive_authority(task, tasks, now_iso, False, warnings)
                 archived.append(task_id)
             if not archived:
@@ -196,6 +423,34 @@ def _archive_entries(fd, state, entries, now_iso, lock_timeout=None):
                          % fd.REPORT_WRITE_ATTEMPTS)
 
 
+def archive_done_today(fd, now=None, dry_run=False, lock_timeout=None):
+    """Archive every `passed` card whose updatedAt is today (local date)."""
+    now = now or datetime.datetime.now().astimezone()
+    try:
+        state = fd._decode_state(fd._read_state_bytes())
+    except OSError as error:
+        raise fd.FleetdError("cannot read state: %s" % error)
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+    entries = {}
+    ids = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        if str(task.get("status") or "") != "passed":
+            continue
+        if isinstance(task.get("archivedAt"), str) and task["archivedAt"] != "":
+            continue
+        if not _same_local_day(task.get("updatedAt") or task.get("reportedAt"), now):
+            continue
+        task_id = str(task.get("id", "")).upper()
+        entries[task_id] = str(task.get("updatedAt") or "")
+        ids.append(task_id)
+    if dry_run:
+        return {"archived": [], "wouldArchive": ids, "skipped": [], "warnings": []}
+    result = _archive_entries(fd, state, entries, fd.iso_now(), lock_timeout=lock_timeout,
+                              reason="done-today")
+    result["wouldArchive"] = ids
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -468,25 +723,24 @@ def _nudge_message_id(item):
 
 
 def record_and_escalate_silence(fd, items, notify=True, strikes=None, now=None,
-                                commander=None, warnings=None, persist=True):
+                                commander=None, warnings=None, record=True):
     """Count one observation per silent item; nudge on the Nth consecutive one.
 
-    `persist=False` is the dry-run mode: the returned counts are computed against
-    the on-disk ledger but neither `silence.json` nor `silence-notify.jsonl` is
-    written.
+    `record=False` is the `patrol --dry-run` path: report the same items but do
+    not read or write silence.json, so a dry run cannot consume a strike.
     """
     strikes = sweep_strikes(strikes)
     now = now or datetime.datetime.now().astimezone()
     now_iso = now.isoformat(timespec="seconds")
     warnings = warnings if warnings is not None else []
-    ledger = read_silence_ledger(fd)
+    ledger = read_silence_ledger(fd) if record else {"observations": {}}
     observations = ledger["observations"]
     observed, waiting, nudged, skipped = [], [], [], []
     for item in items:
         key = silence_key(fd, item)
         entry = observations.get(key) if isinstance(observations.get(key), dict) else {}
         same_epoch = entry.get("lastActivityAt") == item.get("lastActivityAt")
-        count = int(entry.get("count") or 0) + 1 if same_epoch else 1
+        count = (int(entry.get("count") or 0) + 1 if same_epoch else 1) if record else 1
         entry.update({
             "taskId": item["taskId"],
             "round": int(item.get("round") or 0),
@@ -504,6 +758,9 @@ def record_and_escalate_silence(fd, items, notify=True, strikes=None, now=None,
                          "ageMinutes": item.get("ageMinutes"), "alias": item.get("alias")})
         if count < strikes:
             waiting.append(observed[-1])
+            continue
+        if not record:
+            skipped.append(dict(observed[-1], reason="dry-run: not recorded"))
             continue
         if not notify:
             skipped.append(dict(observed[-1], reason="notify disabled"))
@@ -567,12 +824,12 @@ def record_and_escalate_silence(fd, items, notify=True, strikes=None, now=None,
         except OSError:
             pass
         nudged.append(dict(observed[-1], messageId=message_id, leadMessageId=lead_id))
-    _prune_silence(observations, now)
-    if persist:
+    if record:
+        _prune_silence(observations, now)
         write_silence_ledger(fd, ledger)
     return {"strikes": strikes, "minutes": sweep_minutes(None),
             "observed": observed, "waiting": waiting, "nudged": nudged,
-            "skipped": skipped, "warnings": warnings, "persisted": bool(persist)}
+            "skipped": skipped, "warnings": warnings, "dryRun": not record}
 
 
 def _prune_silence(observations, now):
@@ -588,22 +845,15 @@ def _prune_silence(observations, now):
 
 
 def patrol_silence(fd, state, notify=True, now=None, minutes=None, warnings=None,
-                   task_filter=None, persist=None):
-    """Patrol-side pass: the same net sweep runs, so the watch loop enforces it.
-
-    `persist` defaults to `notify`: a dry-run (`notify=False`) must not write the
-    silence ledger. `task_filter` limits the net to the operator's `--task` ids.
-    """
+                   record=True):
+    """Patrol-side pass: the same net sweep runs, so the watch loop enforces it."""
     tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
     commander = state.get("commanderSessionId")
-    candidates, _skipped, _stats = fd.scan_worker_sessions(
-        tasks, commander=commander, task_filter=task_filter)
-    items = detect_silent_workers(fd, tasks, candidates, minutes=minutes, now=now,
-                                  task_filter=task_filter)
-    persist = bool(notify) if persist is None else bool(persist)
+    candidates, _skipped, _stats = fd.scan_worker_sessions(tasks, commander=commander)
+    items = detect_silent_workers(fd, tasks, candidates, minutes=minutes, now=now)
     result = record_and_escalate_silence(fd, items, notify=notify, now=now,
                                          commander=commander, warnings=warnings,
-                                         persist=persist)
+                                         record=record)
     result["silent"] = items
     return result
 

@@ -215,7 +215,7 @@ class RegisterTests(SpawnTestBase):
             for index in range(2)
         ]
         self.assertEqual([proc.wait(timeout=60) for proc in procs], [0, 0])
-        targets = json.loads((self.home / "fleetcord" / "targets.json").read_text(encoding="utf-8"))
+        targets = json.loads((tools_dir / "targets.json").read_text(encoding="utf-8"))
         for index in range(2):
             self.assertEqual(targets["t1%d" % index], "session-concurrent-%d" % index)
 
