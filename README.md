@@ -86,8 +86,8 @@ tools/
   fleet_lifecycle.py    归档 / gc / 静默规则
   fleet_adapters/       Tracker 适配器（v0.1：只读 GitLab）
   tests/                pytest（全部合成 fixture）
-examples/               最小配置、profile 片段、targets 示例
-docs/                   编排协议、操作手册、总监工简报
+examples/               最小配置、profile 片段、targets 模板
+docs/                   编排协议、操作手册、总监工简报、变更流程、开发手册
 ```
 
 ## 配置
@@ -103,6 +103,15 @@ docs/                   编排协议、操作手册、总监工简报
 | `GITLAB_TOKEN` | GitLab Tracker 的 token（变量名可配） |
 
 **凭据只从环境变量或显式 token 文件读取**；不会从业务仓库的 `remote.origin.url` 里抓 token。
+
+常驻 `watch` 的工作区登记表（`targets.json`）属于**运行时配置**，只存在本机 state，不进仓库。仓库只提供脱敏模板 [examples/targets.example.json](examples/targets.example.json)：
+
+```bash
+python tools/fleet_targets.py validate examples/targets.example.json
+python tools/fleet_targets.py init      # 写到 fleetd watch 读取的 state 路径
+```
+
+合并后「代码改了但没生效」多半是漏了重启 watch / 重装 bundle / 本地重新 init；逐项清单见 [docs/change-flow.md](docs/change-flow.md)。
 
 ## 范围与状态
 

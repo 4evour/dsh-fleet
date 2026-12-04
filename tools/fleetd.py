@@ -4845,7 +4845,7 @@ def card_waiting_on(task):
 def workspace_registry_path():
     override = os.environ.get("FLEET_WORKSPACES_FILE")
     if isinstance(override, str) and override.strip() != "":
-        return override.strip()
+        return os.path.expanduser(override.strip())
     return os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
 
 
@@ -5827,14 +5827,15 @@ def command_brief(args):
     return 0
 
 
-FLEET_TARGETS_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
 INBOX_STATE_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "inbox_state.json")
 DEPLOY_JOB_RE = re.compile(r"deploy|release|publish", re.I)
 
 
 def _workspaces_config():
+    # One resolver for every consumer: FLEET_WORKSPACES_FILE must also apply to
+    # the watch loop, not only to the overview/ls display path.
     try:
-        with open(FLEET_TARGETS_FILE, encoding="utf-8-sig") as handle:
+        with open(workspace_registry_path(), encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         data = {}

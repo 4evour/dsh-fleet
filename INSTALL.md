@@ -107,13 +107,18 @@ python tools/fleetd.py brief --json
 
 看到 `T01` 出现在 brief 的「当前在忙」里即安装成功。
 
-## 3. 示例 profile 片段
+## 3. 运行时配置示例
 
-`examples/profile.package.json` 是可直接抄的最小片段；`examples/fleet_watch.targets.json` 是工作区登记表示例（`overview` 只借它取显示名）。复制到：
+`examples/profile.package.json` 是可直接抄的最小片段。
 
+常驻 watch 的工作区登记表是**本地运行态**，仓库只提供脱敏模板 `examples/targets.example.json`：
+
+```bash
+python tools/fleet_targets.py validate examples/targets.example.json
+python tools/fleet_targets.py init          # 写到 fleetd watch 读取的 state 路径
 ```
-$DSH_HOME/fleetcord/state/fleet_watch/targets.json
-```
+
+生成后把 `path` / `session` / `worker` 占位符换成本机值，再跑 `validate --strict`。字段说明见 [examples/README.md](examples/README.md)；这个文件由 watch 每轮重读，`watch --once --json` 可确认已被读到。完整生效流程见 [docs/change-flow.md](docs/change-flow.md)。
 
 ## 4. 常见错误
 

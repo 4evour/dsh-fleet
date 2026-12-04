@@ -186,6 +186,10 @@ jobs:
               text = raw[1:]
               for label, pattern in rules:
                   for match in pattern.finditer(text):
+                      # The all-zero UUID is the sanctioned synthetic placeholder
+                      # (docs tell contributors to use it), never a real session.
+                      if label == "session UUID" and not match.group(0)[8:].replace("-", "").strip("0"):
+                          continue
                       shown = text
                       if label == "secret token":
                           shown = text.replace(match.group(0), match.group(0)[:6] + "***")
