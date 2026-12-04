@@ -123,3 +123,77 @@ v0.1 有意保持窄：
 ## License
 
 MIT。见 [LICENSE](LICENSE)。贡献前请读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+
+## Fleet 工具链（fleetd + DSH 面板插件）
+
+这一节说明 `tools/` 与 `packages/fleetcord/` 的关系：`fleetd` 是唯一的命令行入口，
+`packages/fleetcord/` 就是 Fleet 的 DSH 面板插件（host + client bundle），两者共用同一个状态目录。
+
+### 包含什么
+
+| 文件 | 作用 |
+|---|---|
+| `tools/fleetd.py` | CLI：任务卡、视图、DSH 文件桥、review 门禁、watch |
+| `tools/fleet_identity.py` | 文件版身份层：pid/lock/命令行判定，不嗅探全局进程表 |
+| `tools/fleet_lifecycle.py` | 归档 / gc / 静默 / 工作区分桶规则 |
+| `tools/fleet_health_monitor.py` | 心跳与健康快照（beat 汇总） |
+| `tools/fleet_state_lint.py` / `tools/fleet_state_repair.py` | `state.json` 体检与可逆修复 |
+| `tools/fleet_targets_sync.py` | 工作区登记表同步 |
+| `tools/fleet_task_archive.py` | 任务卡归档 / 恢复（dry-run 默认） |
+| `tools/fleet_watch.py` / `tools/mr_watch.py` | 旧参数兼容薄包装，转调 `fleetd watch` |
+| `tools/sidecar-watchdog.py` / `tools/fleet_sidecar_guard.py` / `tools/fleet_log_rotate.py` | 常驻 sidecar 守护、巡检、日志轮转 |
+| `tools/fleet-bootstrap.ps1` | Windows 开机自启注册（`-DryRun` 可空跑） |
+| `tools/requirements_backfill.py` | 要求台账回填（幂等、可重放） |
+| `tools/fleet_events.py` | 事件层：只把「值变化」变成事件 |
+| `tools/winspawn.py` | 隐藏窗口启动器（sidecar 用） |
+| `tools/tests/` | 上述工具的单测（pytest） |
+
+`packages/fleetcord/` 不是另一个项目：它就是 Fleet 的 DSH 面板插件包
+（`dsh.bundle.patch` 指向 `cordis.patch.yml`），装法见 [INSTALL.md](INSTALL.md)。
+
+### 安装
+
+需求：Python 3.10+（只有读 DSH 会话日志需要 `zstandard`）；Node 20+ 只用于插件包。
+
+```bash
+git clone https://github.com/4evour/fleetcord.git
+cd fleetcord
+python -m pip install pytest pytest-subtests zstandard   # 跑测试 / 读会话日志
+python tools/fleetd.py --help
+```
+
+### 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `FLEET_CONFIG` | `~/.config/fleetcord/config.json` | 配置文件位置 |
+| `DSH_HOME` | `~/.dsh` | DSH 根目录；状态默认写到 `$DSH_HOME/fleetcord` |
+| `FLEET_HOME` | `$DSH_HOME/fleetcord` | 只覆盖状态目录 |
+| `FLEET_WORKSPACE` | `$FLEET_HOME` | `overview` / `brief` 的工作区根 |
+| `FLEET_SESSIONS` | `$DSH_HOME/sessions` | DSH 会话日志目录 |
+| `FLEET_TARGETS` | `$FLEET_HOME/targets.json` | 别名表 |
+| `FLEET_REVIEW_DIR` | `~/local-review` | 本地 review 门禁目录（`review.py` / `config.json`） |
+| `GITLAB_TOKEN` | 空 | Tracker token（变量名可在 `tracker.token_env` 改） |
+| `FLEET_GITLAB_TOKEN_FILE` | 空 | 从文件读 token（默认禁用） |
+
+没有任何默认值指向某台机器：域名、仓库路径、token 全部来自配置文件或环境变量，
+配置示例见 [examples/config.json](examples/config.json)。
+
+### 跑测试
+
+```bash
+python -m pytest tools/tests -q
+```
+
+当前基线：411 passed（含 44 subtests），退出码 0。CI 见 `.github/workflows/ci.yml`
+的 `pytest` job；只跑 Python 工具链不需要安装 Node 依赖。
+
+### 脱敏说明
+
+导入公开仓库前做过一轮脱敏，规则固定：
+
+- 内网 GitLab 主机名 → `tracker.url`（默认 `https://gitlab.example.com` 占位）；
+- 本地绝对路径（盘符 + 用户名）→ `Path(__file__)` 推导、`FLEET_HOME` / `FLEET_REVIEW_DIR`；
+- 内部项目标识与任务编号 → `group/project` 一类通用示例；
+- 密钥形态（模型 key、个人访问令牌、CI token 等）一律不落库，只保留环境变量名。
