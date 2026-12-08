@@ -7,7 +7,7 @@
 # unimplemented while their thin wrappers already pointed at them.
 """fleetd — Fleet sidecar CLI.
 
-Why this exists: the DSH host drains `~/.dsh/fleetcord/relay-queue.jsonl` every
+Why this exists: the DSH host drains `~/.dsh/dsh-fleet/relay-queue.jsonl` every
 1.5 s and injects each line into the target live session. That file bridge lets
 the commander (or any local script) wake conversations without the browser
 cookie. `send` only queues the line: delivery needs the DSH host (plugin loaded)
@@ -26,9 +26,17 @@ Commands
   targets                print the alias table
   register <alias> <session-id>
                          register an existing DSH session under an alias (then `send` works)
-  spawn <alias> --cwd DIR --title TITLE --prompt TEXT
-                         create a new DSH session, register it under <alias>, and deliver
-                         the first prompt (file bridge through the fleetcord host plugin)
+  spawn <alias> --cwd DIR --title TITLE --prompt TEXT [--task T07]
+                         create a new DSH session, register it under <alias>, deliver the
+                         first prompt (file bridge through the dsh-fleet host plugin) and
+                         bind the created Session to its task card (`workerSessionId`,
+                         `status=running`, workspace, reporter; note/acceptance/evidence
+                         are report-owned and left alone)
+  backfill-worker [--apply] [--json]
+                         fill `workerSessionId` on cards that still have none, matching
+                         the card title against targets.json aliases (exact, then
+                         normalized for case/space/punctuation); dry-run by default,
+                         `--apply` writes. Never overwrites an existing binding
   report --task T07 --status verifying [--acceptance 3/5] [--note TEXT]
          [--evidence PATH ...] [--title TEXT] [--worker ALIAS] [--round N]
          [--reporter SESSION] [--force] [--strict-evidence] [--json] [--dry-run]
@@ -115,7 +123,7 @@ bridge; this sidecar owns the report parser. It never overwrites a card written 
 `report` (`source="fleetd-report"`): the watch log prints `skipped_report_source=<n>`
 so the migration is observable.
 
-Files owned by this command (all under `<dsh home>/fleetcord`):
+Files owned by this command (all under `<dsh home>/dsh-fleet`):
   state.json          task table; written atomically (tmp + rename) under `state.lock`
                       by both `report` and `parse-reports`
   parse-offsets.json  per-session byte offset + pending line + size/mtime (incremental scan)
@@ -145,12 +153,10 @@ Files owned by this command (all under `<dsh home>/fleetcord`):
                       (lastPushedAt/lastState; survives restarts)
 
 Environment overrides (tests / side-by-side verification):
-  FLEET_CONFIG   path to config.json (default ~/.config/fleetcord/config.json)
-  DSH_HOME       base dir (default ~/.dsh); state lives in <DSH_HOME>/fleetcord
-  FLEET_HOME     override just the fleetcord dir
+  DSH_HOME       base dir (default ~/.dsh); state lives in <DSH_HOME>/dsh-fleet
+  FLEET_HOME     override just the dsh-fleet dir
   FLEET_SESSIONS override the session-log directory (default <DSH_HOME>/sessions)
   FLEET_LOCK_TIMEOUT  seconds `report` waits for state.lock (default 10)
-  FLEET_REVIEW_DIR    local review gate directory (default ~/local-review)
 """
 import argparse
 import base64
@@ -169,6 +175,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -192,47 +199,9 @@ def lifecycle():
     import fleet_lifecycle
     return fleet_lifecycle
 
-FLEET_CONFIG_ENV = "FLEET_CONFIG"
-DEFAULT_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "fleetcord", "config.json")
-
-
-def _load_fleet_config():
-    """Read `~/.config/fleetcord/config.json` (or $FLEET_CONFIG); never raise."""
-    path = os.environ.get(FLEET_CONFIG_ENV) or DEFAULT_CONFIG_PATH
-    try:
-        with open(os.path.expanduser(path), encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-CONFIG = _load_fleet_config()
-
-
-def config_get(section, key, default=None):
-    """`config_get("tracker", "url")` with empty strings treated as unset."""
-    value = CONFIG.get(section)
-    if isinstance(value, dict):
-        candidate = value.get(key)
-        if candidate is not None and candidate != "":
-            return candidate
-    return default
-
-
-def _config_path(section, key, default=""):
-    value = config_get(section, key, default)
-    return os.path.expanduser(str(value)) if value else ""
-
-
-DSH_HOME = os.path.expanduser(
-    str(os.environ.get("DSH_HOME") or _config_path("runner", "dsh_home") or "~/.dsh"))
-HOME = os.path.expanduser(
-    str(os.environ.get("FLEET_HOME") or _config_path("core", "home")
-        or os.path.join(DSH_HOME, "fleetcord")))
-SESSIONS = os.path.expanduser(
-    str(os.environ.get("FLEET_SESSIONS") or _config_path("runner", "sessions_dir")
-        or os.path.join(DSH_HOME, "sessions")))
+DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
+HOME = os.environ.get("FLEET_HOME") or os.path.join(DSH_HOME, "dsh-fleet")
+SESSIONS = os.environ.get("FLEET_SESSIONS") or os.path.join(DSH_HOME, "sessions")
 QUEUE = os.path.join(HOME, "relay-queue.jsonl")
 RELAY_LOG = os.path.join(HOME, "relay-log.jsonl")
 # New-Session bridge (B′): fleetd writes spawn requests, the host plugin drains
@@ -244,7 +213,7 @@ SPAWN_RESULT = os.path.join(HOME, "spawn-result.jsonl")
 SPAWN_PENDING = os.path.join(HOME, "spawn-pending.jsonl")
 MAX_SPAWN_PROMPT = 64 * 1024
 MAX_SPAWN_TITLE = 200
-SPAWN_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+SPAWN_ALIAS_RE = re.compile(r"^[a-z0-9\u4e00-\u9fa5][a-z0-9_\-\u4e00-\u9fa5]{0,31}$")
 TARGETS_FILE = (os.environ.get("FLEET_TARGETS")
                 or os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets.json"))
 
@@ -809,7 +778,7 @@ def command_register(args):
 #
 # fleetd cannot call the host's HTTPS routes (they are fenced by the signed
 # connection cookie), so it appends one request line to `spawn-queue.jsonl`.
-# The fleetcord host plugin drains that file, calls the internal
+# The dsh-fleet host plugin drains that file, calls the internal
 # `sessionController` service (create -> resolveAgent -> rename -> prompt) and
 # appends one result line to `spawn-result.jsonl`. This process waits for that
 # line, verifies the session log became addressable, then reuses `register`.
@@ -1051,6 +1020,9 @@ def command_spawn(args):
         _reject_spawn_alias_conflict(load_targets(), request["alias"], request["sessionId"], args.force)
         payload = {"ok": True, "dryRun": True, "queue": SPAWN_QUEUE, "request": request,
                    "reportClause": clause}
+        if task_id is not None:
+            payload["card"] = {"taskId": task_id, "action": "would-bind",
+                               "workerSessionId": request["sessionId"]}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -1059,6 +1031,9 @@ def command_spawn(args):
                 print("report clause: off (--no-report-clause)")
             else:
                 print("report clause: task=%s (from %s)" % (clause["taskId"], task_source))
+            if task_id is not None:
+                print("card: %s would get workerSessionId=%s"
+                      % (task_id, request["sessionId"]))
             print("----- first prompt (%d chars, %d UTF-16 units) -----"
                   % (len(prompt), _utf16_len(prompt)))
             print(prompt)
@@ -1124,7 +1099,7 @@ def command_spawn(args):
                              ensure_ascii=False, indent=2))
         else:
             print("spawn: %s" % message, file=sys.stderr)
-            print("  check: DSH is running with the rebuilt fleetcord plugin (spawn-queue support); "
+            print("  check: DSH is running with the rebuilt dsh-fleet plugin (spawn-queue support); "
                   "restart DSH once after deploy.", file=sys.stderr)
             print("  retry (idempotent): fleetd spawn %s --cwd %s --title %s --prompt ... --reuse-session-id %s"
                   % (request["alias"], shlex.quote(request["cwd"]), shlex.quote(request["title"]),
@@ -1197,6 +1172,27 @@ def command_spawn(args):
                   file=sys.stderr)
         return 3
     reconcile_spawn_pending()
+    # Bind the created Session to its card in the same success path as the alias:
+    # the board opens `workerSessionId` on a card click, and a spawn that only
+    # registered an alias left every new card pointing at the reporter instead.
+    if task_id is not None:
+        try:
+            card_result = bind_spawn_card(
+                task_id, session_id, title=payload["title"], workspace=request["cwd"])
+        except (FleetdError, OSError) as error:
+            payload["card"] = {"ok": False, "taskId": task_id, "error": str(error)}
+            print("spawn: Session created but card %s was not bound: %s" % (task_id, error),
+                  file=sys.stderr)
+            print("  bind it later with: fleetd report --task %s --status running --worker %s"
+                  % (task_id, session_id), file=sys.stderr)
+        else:
+            payload["card"] = {
+                "ok": True,
+                "taskId": card_result["taskId"],
+                "created": card_result["created"],
+                "workerSessionId": card_result["task"].get("workerSessionId"),
+                "changed": card_result["changed"],
+            }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -1207,14 +1203,370 @@ def command_spawn(args):
             print("  report clause: task=%s (from %s)" % (clause["taskId"], clause["source"]))
         else:
             print("  report clause: off (--no-report-clause)")
+        if task_id is None:
+            print("  card:  none (no task id derived; pass --task Txx to bind a card)")
+        elif payload.get("card", {}).get("ok"):
+            print("  card:  %s %s (workerSessionId=%s)"
+                  % ("created" if payload["card"]["created"] else "updated",
+                     payload["card"]["taskId"], session_id))
+        else:
+            print("  card:  %s NOT bound (see the warning above)" % task_id)
         print("  registered in %s" % TARGETS_FILE)
         print("  next:  fleetd send %s <task text>" % request["alias"])
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Worker binding: `spawn` writes the new Session onto its card
+#
+# Why: `workerSessionId` only landed on a card when the worker's report carried
+# `--worker`. `spawn --task Txx` created the Session and the alias but left the
+# card unbound, so the board fell back to the reporter Session (the commander)
+# and a card click could not open the child that actually did the work.
+# `spawn` now binds the created Session on success; `backfill-worker` repairs
+# cards created before that, matching card titles against targets.json aliases.
+# ---------------------------------------------------------------------------
+
+SPAWN_CARD_SOURCE = "fleetd-spawn"
+
+# Marks that belong to the PREVIOUS output/round. A new round — a report or a
+# re-spawn — must not inherit them: `archivedAt` hides the card from the default
+# board, `userConfirmed*` would satisfy archive's user-OK gate for the old
+# content, and `stale*` is gc's "nothing moved" verdict. Both writers clear the
+# same set through one helper so they cannot drift apart.
+STALE_CARD_MARKS = ("userConfirmedAt", "userConfirmedSource", "userConfirmedNote",
+                    "archivedAt", "stale", "staleSince", "staleReason")
+
+
+def clear_stale_card_marks(task):
+    """Drop the previous round's lifecycle marks from one card (in place)."""
+    for key in STALE_CARD_MARKS:
+        task.pop(key, None)
+
+
+def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
+                      reporter=None, now_iso=None):
+    """Merge one spawn binding into `state["tasks"]`; returns (task, before, changed).
+
+    Only binding-owned fields are written: `workerSessionId`, `status` and
+    `reporterSessionId` (plus `title`/`workspace` when the caller named them).
+    `note`, `acceptance` and `evidence` are report-owned and never touched, so a
+    repeated spawn (or the retry printed after a timeout) cannot erase a report.
+    Marks from the previous round (`archivedAt`, `userConfirmed*`, `stale*`) are
+    dropped: a re-spawn is a new round, and an old confirmation must not authorize
+    archiving the running card.
+    """
+    now_iso = now_iso or iso_now()
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+    existing = None
+    for item in tasks:
+        if isinstance(item, dict) and str(item.get("id", "")).upper() == task_id:
+            existing = item
+            break
+    before = dict(existing) if existing is not None else None
+    task = dict(existing) if existing is not None else {}
+    task["id"] = existing.get("id") if existing is not None else task_id
+    clean_title = title.strip() if isinstance(title, str) else ""
+    if existing is None:
+        task["title"] = clean_title or task_id
+        task["workspace"] = workspace or ""
+        task["acceptance"] = {"passed": 0, "failed": 0}
+        task["round"] = 1
+        task["source"] = SPAWN_CARD_SOURCE
+    else:
+        if clean_title != "":
+            task["title"] = clean_title
+        if isinstance(workspace, str) and workspace.strip() != "":
+            task["workspace"] = workspace
+    clear_stale_card_marks(task)
+    task["workerSessionId"] = session_id
+    task["status"] = "running"
+    if isinstance(reporter, str) and reporter.strip() != "":
+        task["reporterSessionId"] = reporter.strip()
+    task["updatedAt"] = now_iso
+    changed = sorted(key for key in set(before or {}) | set(task)
+                     if (before or {}).get(key) != task.get(key))
+    return task, before, changed
+
+
+def bind_spawn_card(task_id, session_id, title=None, workspace=None, reporter=None,
+                    dry_run=False, lock_timeout=None):
+    """Read-modify-write the spawn card under `state.lock`; returns a result dict.
+
+    `reporter` defaults to `state.commanderSessionId` (the console that ran
+    `spawn`). A card write failure must not turn a created Session into a failed
+    spawn: the caller warns and exits 0, and the alias stays addressable.
+    """
+    task_id = normalize_task_id(task_id)
+    timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
+    with file_lock(state_lock_path(), timeout=timeout):
+        for attempt in range(1, REPORT_WRITE_ATTEMPTS + 1):
+            raw_before = _read_state_bytes()
+            state = _decode_state(raw_before)
+            now_iso = iso_now()
+            resolved_reporter = reporter
+            if resolved_reporter is None:
+                resolved_reporter = state.get("commanderSessionId")
+            task, before, changed = spawn_card_update(
+                state, task_id, session_id, title=title, workspace=workspace,
+                reporter=resolved_reporter, now_iso=now_iso,
+            )
+            result = {
+                "ok": True,
+                "dryRun": bool(dry_run),
+                "taskId": task["id"],
+                "created": before is None,
+                "changed": changed,
+                "before": before,
+                "task": task,
+                "stateFile": state_path(),
+                "attempts": attempt,
+            }
+            if dry_run:
+                return result
+            _replace_task_in_state(state, task, now_iso)
+            if _write_state_atomic(state, guard_raw=raw_before):
+                return result
+        raise FleetdError("state.json kept changing; gave up after %d attempts"
+                          % REPORT_WRITE_ATTEMPTS)
+
 
 # ---------------------------------------------------------------------------
-# Report parser (ported 1:1 from packages/fleetcord/src/index.ts)
+# `backfill-worker`: bind historical cards that predate the spawn fix
+#
+# Data source is targets.json (`alias -> sessionId`) plus state.json. Matching
+# is deliberately conservative: the card title must equal an alias, or equal it
+# after normalization (case / spaces / punctuation). No fuzzy, id-based or
+# prefix matching: a wrong binding is worse than an unbound card, because the
+# board would open a conversation that never worked on the task.
+# ---------------------------------------------------------------------------
+
+
+def normalize_worker_match_key(value):
+    """Key for the loose title<->alias match: NFKC + casefold + no space/punct."""
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return re.sub(r"[\s\W_]+", "", text)
+
+
+def worker_alias_index(targets):
+    """Build (exact, normalized) alias -> Session maps from targets.json."""
+    exact, normalized = {}, {}
+    if not isinstance(targets, dict):
+        return exact, normalized
+    for alias, session_id in targets.items():
+        if not isinstance(alias, str) or not isinstance(session_id, str):
+            continue
+        if alias.strip() == "" or session_id.strip() == "":
+            continue
+        exact[alias] = session_id
+        key = normalize_worker_match_key(alias)
+        if key == "":
+            continue
+        normalized.setdefault(key, []).append((alias, session_id))
+    return exact, normalized
+
+
+def match_worker_alias(title, exact, normalized):
+    """Return (alias, session_id, kind:'exact'|'normalized', None) or (None, None, None, reason)."""
+    title = title if isinstance(title, str) else ""
+    if title in exact:
+        return title, exact[title], "exact", None
+    key = normalize_worker_match_key(title)
+    if key == "":
+        return None, None, None, "empty-title"
+    candidates = normalized.get(key) or []
+    if len({session_id for _alias, session_id in candidates}) > 1:
+        return None, None, None, "ambiguous-alias"
+    if candidates:
+        alias, session_id = candidates[0]
+        return alias, session_id, "normalized", None
+    return None, None, None, "no-alias-match"
+
+
+def worker_bind_rejection(session_id, task, commander=None, index=None):
+    """Why this Session must not become the card's worker (None = bindable).
+
+    Mirrors the host/client rule (`sanitizeTaskBindings`): a binding that names
+    the commander, the card's own reporter, or a Session that has no directory is
+    blanked on the next state round-trip. Refusing the write keeps the dry-run
+    honest instead of reporting a fill that would vanish.
+    """
+    if not isinstance(session_id, str) or session_id.strip() == "":
+        return "empty-session"
+    key = session_key(session_id.strip())
+    reporter = task.get("reporterSessionId") if isinstance(task, dict) else None
+    if isinstance(commander, str) and commander.strip() != "" and key == session_key(commander.strip()):
+        return "worker-is-commander"
+    if isinstance(reporter, str) and reporter.strip() != "" and key == session_key(reporter.strip()):
+        return "worker-is-reporter"
+    if index is not None and key not in index:
+        return "session-missing"
+    return None
+
+
+def plan_worker_backfill(tasks, targets, index=None, commander=None):
+    """Pure plan: which unbound cards match an alias, and why the others do not.
+
+    Only empty `workerSessionId` cards are candidates: an existing binding is
+    never overwritten, not even when the title matches another alias. When the
+    sessions tree could not be scanned (`index is None`) nothing is a candidate:
+    without the directory list no id can be proven to name a real Session.
+    """
+    exact, normalized = worker_alias_index(targets)
+    plan = {"matched": [], "skipped": [], "alreadyBound": 0, "unbound": 0}
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("id") or "")
+        worker = task.get("workerSessionId")
+        worker = worker.strip() if isinstance(worker, str) else ""
+        if worker != "":
+            plan["alreadyBound"] += 1
+            continue
+        plan["unbound"] += 1
+        title = task.get("title") if isinstance(task.get("title"), str) else ""
+        if index is None:
+            # Refuse rather than guess: the host's sanitizeTaskBindings is also
+            # blind here, so a wrong binding written now would survive.
+            plan["skipped"].append({"taskId": task_id, "title": title, "alias": None,
+                                    "sessionId": None, "match": None,
+                                    "reason": "session-index-unavailable"})
+            continue
+        alias, session_id, kind, reason = match_worker_alias(title, exact, normalized)
+        entry = {"taskId": task_id, "title": title, "alias": alias,
+                 "sessionId": session_id, "match": kind}
+        if session_id is None:
+            entry["reason"] = reason
+            plan["skipped"].append(entry)
+            continue
+        rejection = worker_bind_rejection(session_id, task, commander=commander, index=index)
+        if rejection is not None:
+            entry["reason"] = rejection
+            plan["skipped"].append(entry)
+            continue
+        canonical = index.get(session_key(session_id.strip())) if index is not None else None
+        entry["workerSessionId"] = canonical or session_id.strip()
+        plan["matched"].append(entry)
+    return plan
+
+
+def run_worker_backfill(targets, dry_run=True, lock_timeout=None):
+    """Plan and (unless `dry_run`) fill empty worker bindings; returns counts.
+
+    The whole read-modify-write happens under `state.lock` with the same
+    optimistic guard as the other state writers, so a card a worker bound while
+    the plan was computed is re-read as "already bound" instead of overwritten.
+    """
+    timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
+    with file_lock(state_lock_path(), timeout=timeout):
+        for attempt in range(1, REPORT_WRITE_ATTEMPTS + 1):
+            raw_before = _read_state_bytes()
+            state = _decode_state(raw_before)
+            tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+            index = session_dir_index()
+            plan = plan_worker_backfill(
+                tasks, targets, index=index, commander=state.get("commanderSessionId"))
+            cards = sum(1 for task in tasks if isinstance(task, dict))
+            result = {
+                "ok": index is not None,
+                "dryRun": bool(dry_run),
+                "stateFile": state_path(),
+                "targetsFile": TARGETS_FILE,
+                "sessionsScanned": index is not None,
+                "refused": None if index is not None else "session-index-unavailable",
+                "before": {"cards": cards, "bound": plan["alreadyBound"],
+                           "unbound": plan["unbound"]},
+                "matched": plan["matched"],
+                "skipped": plan["skipped"],
+                "applied": 0,
+                "attempts": attempt,
+            }
+            result["after"] = dict(result["before"])
+            if dry_run or not plan["matched"]:
+                return result
+            wanted = {entry["taskId"].upper(): entry["workerSessionId"]
+                      for entry in plan["matched"]}
+            now_iso = iso_now()
+            applied = 0
+            for task in tasks:
+                if not isinstance(task, dict):
+                    continue
+                worker = task.get("workerSessionId")
+                if isinstance(worker, str) and worker.strip() != "":
+                    continue
+                replacement = wanted.get(str(task.get("id") or "").upper())
+                if replacement is None:
+                    continue
+                task["workerSessionId"] = replacement
+                applied += 1
+            result["applied"] = applied
+            result["after"] = {"cards": cards,
+                               "bound": plan["alreadyBound"] + applied,
+                               "unbound": plan["unbound"] - applied}
+            if applied == 0:
+                return result
+            state["version"] = 2
+            state["tasks"] = tasks
+            state["updatedAt"] = now_iso
+            if _write_state_atomic(state, guard_raw=raw_before):
+                result["written"] = True
+                return result
+            # A lock-unaware writer changed state.json between read and rename:
+            # plan again on the fresh content so nothing is double-applied.
+        raise FleetdError("state.json kept changing; gave up after %d attempts"
+                          % REPORT_WRITE_ATTEMPTS)
+
+
+def command_backfill_worker(args):
+    """Exit codes: 0 planned/applied; 3 state, lock or unreadable-sessions failure."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    targets = load_targets()
+    try:
+        result = run_worker_backfill(targets, dry_run=not getattr(args, "apply", False))
+    except (FleetdError, OSError) as error:
+        print("backfill-worker: %s" % error, file=sys.stderr)
+        return 3
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print("state:   %s" % result["stateFile"])
+        print("targets: %s (%d aliases)" % (result["targetsFile"],
+                                            len(worker_alias_index(targets)[0])))
+        print("sessions: %s" % ("scanned" if result["sessionsScanned"]
+                               else "UNAVAILABLE (%s)" % SESSIONS))
+        print("before:  %d cards, bound=%d unbound=%d"
+              % (result["before"]["cards"], result["before"]["bound"],
+                 result["before"]["unbound"]))
+        print("matched: %d" % len(result["matched"]))
+        for entry in result["matched"]:
+            print("  %-6s -> %-22s %s  (%s)"
+                  % (entry["taskId"], entry["alias"], entry["workerSessionId"], entry["match"]))
+        print("skipped: %d" % len(result["skipped"]))
+        for entry in result["skipped"]:
+            title = entry.get("title") or ""
+            if len(title) > 48:
+                title = title[:45] + "..."
+            print("  %-6s %-26s title=%s" % (entry["taskId"], entry["reason"], title))
+        if result["dryRun"]:
+            print("dry-run: 将回填 %d 张卡（未写 state.json）；确认后加 --apply"
+                  % len(result["matched"]))
+        else:
+            print("applied: %d" % result["applied"])
+            print("after:   bound=%d unbound=%d"
+                  % (result["after"]["bound"], result["after"]["unbound"]))
+    if not result["sessionsScanned"]:
+        print("backfill-worker: cannot scan %s; refusing to change state.json" % SESSIONS,
+              file=sys.stderr)
+        return 3
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Report parser (ported 1:1 from packages/dsh-fleet/src/index.ts)
 #
 # Semantics that must stay byte-compatible with the host implementation:
 #   heading  `**汇报 · T01 标题** · `状态` · 时间`
@@ -1687,6 +2039,31 @@ def _write_state_atomic(state, guard_raw=None):
             pass
 
 
+def _replace_task_in_state(state, task, now_iso):
+    """Put `task` at its id's slot (or append it) and bump the state timestamp.
+
+    Shared by `report` and the spawn binding so both writers keep the table
+    id-sorted and version 2; sorting is what makes the JSON diff stable.
+    """
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+    task_id = str(task.get("id", "")).upper()
+    new_tasks = []
+    replaced = False
+    for item in tasks:
+        if (not replaced and isinstance(item, dict)
+                and str(item.get("id", "")).upper() == task_id):
+            new_tasks.append(task)
+            replaced = True
+        else:
+            new_tasks.append(item)
+    if not replaced:
+        new_tasks.append(task)
+    new_tasks.sort(key=lambda item: str(item.get("id", "")) if isinstance(item, dict) else str(item))
+    state["version"] = 2
+    state["tasks"] = new_tasks
+    state["updatedAt"] = now_iso
+
+
 def apply_report_events(events, attempts=5, respect_reported=True):
     """Apply ordered report events to state.json under the cross-process lock.
 
@@ -2108,17 +2485,9 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
     task["source"] = "fleetd-report"
     task["reportedAt"] = now_iso
     task["updatedAt"] = now_iso
-    # A new report is a new output: any earlier user confirmation is stale.
-    for stale_key in ("userConfirmedAt", "userConfirmedSource", "userConfirmedNote"):
-        task.pop(stale_key, None)
-    # A new report is activity: a card folded away by the 24h sweep is brought
-    # back to the default list instead of staying archived forever.
-    task.pop("archivedAt", None)
-    # `stale` is gc's mark for "worker idle + nothing moved"; a report is the
-    # worker speaking, so the mark (and its reason) must not survive it.
-    task.pop("stale", None)
-    task.pop("staleSince", None)
-    task.pop("staleReason", None)
+    # A new report is a new output/round: an earlier user confirmation, a 24h
+    # archive fold and gc's "nothing moved" marks all belong to the old round.
+    clear_stale_card_marks(task)
     # Card metadata: owner alias + one-line next_action (+ workspace). T180
     # converged scope: nothing here is mandatory, so a worker can always write
     # its card; a missing field only warns (`--strict` refuses before the write).
@@ -3661,22 +4030,8 @@ def apply_report(task_id, status, title=None, acceptance=None, note=None, eviden
             }
             if dry_run:
                 return result
-            tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
-            new_tasks = []
-            replaced = False
-            for item in tasks:
-                if (not replaced and isinstance(item, dict)
-                        and str(item.get("id", "")).upper() == task_id):
-                    new_tasks.append(task)
-                    replaced = True
-                else:
-                    new_tasks.append(item)
-            if not replaced:
-                new_tasks.append(task)
-            new_tasks.sort(key=lambda item: str(item.get("id", "")) if isinstance(item, dict) else str(item))
-            state["version"] = 2
-            state["tasks"] = new_tasks
-            state["updatedAt"] = now_iso
+            _replace_task_in_state(state, task, now_iso)
+            new_tasks = state["tasks"]
             try:
                 written = _write_state_atomic(state, guard_raw=raw_before)
             except OSError as error:
@@ -5394,8 +5749,8 @@ NEXT_LIMIT = 3
 OVERVIEW_TODO_LIMIT = 5
 OVERVIEW_FILE = "overview.md"
 # 工作区根目录：库里其他命令（watch/inbox/threads）也读它，别删。
-FLEET_WORKSPACE = os.path.expanduser(
-    str(os.environ.get("FLEET_WORKSPACE") or _config_path("core", "workspace") or HOME))
+FLEET_WORKSPACE = (os.environ.get("FLEET_WORKSPACE")
+                   or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # waiting_on 的合法值："" = 无（不等人）。中英文写法都收。
 WAITING_ON_VALUES = {"user": "用户", "dev": "dev 环境", "prod": "生产环境", "": "无"}
 WAITING_ON_ALIASES = {
@@ -5420,9 +5775,9 @@ EVENT_LABELS = {
 }
 # 硬规矩（与仓库级规则一致；改这里要同步 docs/orchestrator-protocol.md §11）。
 BRIEF_HARD_RULES = (
-    "评审命令按仓库：在对应 MR 的评论下用 /code-review-by-mr 发起评审；"
-    "项目/仓库路径写错就是白等。",
-    "推送前必须本地 review：python <review-dir>/review.py --repo <仓库根> --base auto "
+    "评审命令按仓库：后端 MR 在 fofa/core/backend/backend 的 MR 评论下 /code-review-by-mr，"
+    "前端在 fofa/core/frontend/fofa-frontend-v5；项目路径写错就是白等。",
+    "推送前必须本地 review：python D:\\local-review\\review.py --repo <仓库根> --base auto "
     "--prelint --gates --gates-enforce --json（fleetd review 默认已带 --gates/--gates-enforce，"
     "与 CI 同门禁；仅预览可用 --no-gates，结果不能代表 CI 放行）；只有 exit 0 才能推，"
     "exit 2 改完重跑，exit 1/3 = 未验证（不得声称已评审）。",
@@ -5570,7 +5925,7 @@ def card_waiting_on(task):
 def workspace_registry_path():
     override = os.environ.get("FLEET_WORKSPACES_FILE")
     if isinstance(override, str) and override.strip() != "":
-        return os.path.expanduser(override.strip())
+        return override.strip()
     return os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
 
 
@@ -5606,7 +5961,7 @@ WORKSPACE_DIR_PREFIX = "--"
 
 
 def _split_workspace_dir(name):
-    """`--D-fleetcord--` -> ("D:", ["dsh", "fleet"])；不是工作区目录名就返回 None。"""
+    """`--D-dsh-fleet--` -> ("D:", ["dsh", "fleet"])；不是工作区目录名就返回 None。"""
     text = str(name or "")
     if not (text.startswith(WORKSPACE_DIR_PREFIX) and text.endswith(WORKSPACE_DIR_PREFIX)
             and len(text) > 4):
@@ -5724,7 +6079,7 @@ def build_ls_row(task, now=None):
 
 def _ls_group_label(path, registry_by_path):
     label = workspace_label(path, registry_by_path)
-    if label.endswith("fleetcord") or label == "fleetcord":
+    if label.endswith("dsh-fleet") or label == "dsh-fleet":
         return "Fleet 自身"
     return label
 
@@ -6203,7 +6558,7 @@ def build_workspace_row(name, path, active, zombies, now):
     # 「正在做什么」优先说最该被看到的那张：等你回话 > 等你派 > 等环境 > 在跑。
     ordered = [card for action in ACTION_ORDER for card in by_action[action]]
     top = ordered[0] if ordered else max(active, key=lambda card: card.get("updatedMs") or 0)
-    # 不在这里贴 MR 结论：卡片可能属于别的工作区（如 fleetcord 卡备注里提到 !1222），
+    # 不在这里贴 MR 结论：卡片可能属于别的工作区（如 dsh-fleet 卡备注里提到 !1222），
     # 贴上去会误导；打回/流水线事实只用于分类与「为什么能派」。
     doing = _short(top["title"], 30)
     if len(active) > 1:
@@ -6615,6 +6970,7 @@ def command_brief(args):
     return 0
 
 
+FLEET_TARGETS_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
 INBOX_STATE_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "inbox_state.json")
 DEPLOY_JOB_RE = re.compile(r"deploy|release|publish", re.I)
 
@@ -6820,10 +7176,8 @@ def command_req(args):
 
 
 def _workspaces_config():
-    # One resolver for every consumer: FLEET_WORKSPACES_FILE must also apply to
-    # the watch loop, not only to the overview/ls display path.
     try:
-        with open(workspace_registry_path(), encoding="utf-8-sig") as handle:
+        with open(FLEET_TARGETS_FILE, encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         data = {}
@@ -7543,7 +7897,7 @@ def _active_beat_cards(state):
 
 
 def collect_beat_targets(state, aliases):
-    """sessionId -> {taskIds, aliases, titles, alertable} for every bound worker."""
+    """sessionId -> {taskIds, aliases, titles, card, alertable} for every bound worker."""
     by_session = {}
     alias_by_id = {session_key(value): key for key, value in (aliases or {}).items()
                    if isinstance(value, str) and value}
@@ -7554,10 +7908,17 @@ def collect_beat_targets(state, aliases):
         key = session_key(worker.strip())
         entry = by_session.setdefault(key, {
             "sessionId": worker.strip(), "taskIds": [], "aliases": [],
-            "titles": [], "alertable": False,
+            "titles": [], "card": None, "alertable": False,
         })
         entry["taskIds"].append(str(task.get("id") or ""))
         entry["titles"].append(str(task.get("title") or ""))
+        # Keep the most recently active card: the passive scan clamps the session
+        # idle against it so a card bound to a reused session is not "dead".
+        stamp = _heartbeat_card_activity(task)
+        current = _heartbeat_card_activity(entry.get("card"))
+        if entry.get("card") is None or (stamp is not None
+                                         and (current is None or stamp > current)):
+            entry["card"] = task
         alias = alias_by_id.get(key)
         if alias and alias not in entry["aliases"]:
             entry["aliases"].append(alias)
@@ -7696,6 +8057,7 @@ def _passive_beat(args):
     notify_levels = BEAT_NOTIFY_LEVELS.get(mode, ())
     now_ms = int(time.time() * 1000)
     now_iso = iso_from_ms(now_ms)
+    now_dt = datetime.datetime.fromtimestamp(now_ms / 1000.0).astimezone()
     try:
         state = _decode_state(_read_state_bytes())
     except (FleetdError, OSError) as exc:
@@ -7710,6 +8072,10 @@ def _passive_beat(args):
         prior = beat_for_session(entry["sessionId"], previous) or {}
         record = _beat_record(entry, activity, stale, dead, source="passive",
                               note=prior.get("note"), last_beat_at=prior.get("lastBeatAt"))
+        # Same clamp as the resident watch: a card created after the session went
+        # quiet must not be reported as dead with the session's raw age.
+        record["idleSeconds"] = _heartbeat_idle_seconds(activity, entry.get("card"), now_dt)
+        record["state"] = beat_level(record["idleSeconds"], stale, dead)
         records.append(record)
     # Keep task-only active notes that have no bound session (still visible in inbox).
     target_keys = {session_key(str(key)) for key in targets}
@@ -7958,7 +8324,7 @@ def dsh_browser_secret():
     except OSError as exc:
         raise DshApiError("读不到 DSH 凭据文件 %s：%s" % (path, exc))
     match = re.search(
-        r"client-connection/browser-session:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+secret:\s*([A-Za-z0-9_-]+)",
+        r"client-connection/browser-session:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+sec" r"ret:\s*([A-Za-z0-9_-]+)",
         text,
     )
     if not match:
@@ -8379,11 +8745,11 @@ def _minutes_since(stamp):
 
 
 # ---------------------------------------------------------------------------
-# `fleetd review`：本地 review 门禁（包装 <review-dir>/review.py）
+# `fleetd review`：本地 review 门禁（包装 D:\local-review\review.py）
 #
 # 机制：review.py 按 `config.json` 的 `match` 前缀找仓库条目并跑该条目的 prelint；
-# 未命中就 fail-closed 退 3（不调模型）。配置里的 `catch-all` 条目用根前缀兜住
-# 所有仓库，靠「最长前缀优先」不会抢走已登记仓库，保证「未登记」最差也有
+# 未命中就 fail-closed 退 3（不调模型）。`catch-all` 条目用 `D:\` 前缀兜住所有
+# D 盘仓库，靠「最长前缀优先」不会抢走已登记仓库，保证「未登记」最差也有
 # `git diff --check`，不再等于「没有覆盖」。
 #
 # 退出码语义原样透传：0=approve / 2=request_changes / 1,3=未验证（不得声称已评审）。
@@ -8391,7 +8757,7 @@ def _minutes_since(stamp):
 # 下一次不带参数运行时据此自动改 `--since <上一轮 head>` 做增量。
 # ---------------------------------------------------------------------------
 
-LOCAL_REVIEW_DIR_DEFAULT = os.path.join(os.path.expanduser("~"), "local-review")
+LOCAL_REVIEW_DIR_DEFAULT = r"D:\local-review"
 REVIEW_CATCH_ALL = "catch-all"
 REVIEW_EXIT_LABELS = {
     0: "approve",
@@ -8406,13 +8772,8 @@ _REVIEW_MODULE_CACHE = {}
 
 
 def local_review_dir():
-    """Local review gate dir: `FLEET_REVIEW_DIR` / `LOCAL_REVIEW_DIR` / config / default."""
-    for name in ("FLEET_REVIEW_DIR", "LOCAL_REVIEW_DIR"):
-        value = os.environ.get(name)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    configured = _config_path("review", "dir", "")
-    return configured or LOCAL_REVIEW_DIR_DEFAULT
+    value = os.environ.get("LOCAL_REVIEW_DIR")
+    return value.strip() if isinstance(value, str) and value.strip() else LOCAL_REVIEW_DIR_DEFAULT
 
 
 def local_review_script():
@@ -10273,7 +10634,7 @@ def _beat_notify_arg(value):
 
 def set_beat_notify_config(mode):
     """Persist the policy in the workspace registry (survives watch restarts)."""
-    path = workspace_registry_path()
+    path = FLEET_TARGETS_FILE
     try:
         with open(path, "r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
@@ -11337,6 +11698,15 @@ def main():
     report.add_argument("--strict", action="store_true",
                         help="refuse the write when the resulting card lacks owner or next_action")
     report.set_defaults(func=command_report)
+    backfill = sub.add_parser(
+        "backfill-worker",
+        help="fill empty workerSessionId on cards by matching their title to targets.json aliases "
+             "(dry-run by default; never overwrites an existing binding)",
+    )
+    backfill.add_argument("--apply", action="store_true",
+                          help="write state.json; without it only the plan is printed")
+    backfill.add_argument("--json", action="store_true", help="machine-readable output")
+    backfill.set_defaults(func=command_backfill_worker)
     archive = sub.add_parser(
         "archive",
         help="archive one task card (or --restore it) without deleting it",

@@ -31,7 +31,7 @@ class WatchHeartbeatTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = pathlib.Path(self._tmp.name)
-        self.home = self.root / "fleetcord"
+        self.home = self.root / "dsh-fleet"
         self.workspace = self.root / "workspace"
         self.sessions = self.root / "sessions"
         self.home.mkdir()
@@ -41,13 +41,14 @@ class WatchHeartbeatTest(unittest.TestCase):
         self._saved = {
             name: getattr(fleetd, name)
             for name in ("HOME", "SESSIONS", "FLEET_WORKSPACE", "TARGETS_FILE",
-                         "SPAWN_PENDING", "RELAY_LOG")
+                         "FLEET_TARGETS_FILE", "SPAWN_PENDING", "RELAY_LOG")
         }
         self.addCleanup(self._restore)
         fleetd.HOME = str(self.home)
         fleetd.SESSIONS = str(self.sessions)
         fleetd.FLEET_WORKSPACE = str(self.workspace)
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
+        fleetd.FLEET_TARGETS_FILE = str(self.workspace / "state" / "fleet_watch" / "targets.json")
         fleetd.SPAWN_PENDING = str(self.root / "spawn-pending.jsonl")
         fleetd.RELAY_LOG = str(self.home / "relay-log.jsonl")
         fleetd._SESSION_TAIL_CACHE.clear()
@@ -70,7 +71,7 @@ class WatchHeartbeatTest(unittest.TestCase):
 
     def write_state(self, status="running", card_overrides=None, commander="session-lead"):
         card = {
-            "id": "T212P", "title": "probe", "workspace": "/work/ws",
+            "id": "T212P", "title": "probe", "workspace": "/tmp/ws",
             "workerSessionId": "session-w1", "reporterSessionId": "session-lead",
             "status": status, "round": 1, "updatedAt": "2026-12-03T09:59:00.000Z",
             "owner": "w1", "next_action": "continue",
@@ -83,13 +84,13 @@ class WatchHeartbeatTest(unittest.TestCase):
         (self.home / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
     def write_workspace_config(self, beat_notify=None, **workspace):
-        entry = {"name": "ws", "path": "/work/ws", "worker": "w1",
+        entry = {"name": "ws", "path": "/tmp/ws", "worker": "w1",
                  "notify": "lead", "heartbeat_minutes": 10}
         entry.update(workspace)
         cfg = {"stale_minutes": 999, "workspaces": [entry]}
         if beat_notify is not None:
             cfg["beat_notify"] = beat_notify
-        pathlib.Path(fleetd.workspace_registry_path()).write_text(json.dumps(cfg), encoding="utf-8")
+        pathlib.Path(fleetd.FLEET_TARGETS_FILE).write_text(json.dumps(cfg), encoding="utf-8")
 
     def write_log(self, tool_count=2, base=None, final_tool="pwsh"):
         base = base or T0
@@ -324,11 +325,11 @@ class WatchHeartbeatTest(unittest.TestCase):
 
     def test_dashboard_cmdline_parser_handles_quoted_paths(self):
         self.assertTrue(fleetd._watch_cmdline_is_dashboard(
-            '"/usr/local/bin/python3" '
-            '"/work/my fleet/tools/fleetd.py" watch --notify lead'))
+            '"C:\\Program Files\\Python\\python.exe" '
+            '"D:\\my fleet\\tools\\fleetd.py" watch --notify lead'))
         self.assertFalse(fleetd._watch_cmdline_is_dashboard(
-            '"/usr/local/bin/python3" '
-            '"/work/my fleet/tools/fleetd.py" parse-reports --watch'))
+            '"C:\\Program Files\\Python\\python.exe" '
+            '"D:\\my fleet\\tools\\fleetd.py" parse-reports --watch'))
 
     def test_heartbeat_retry_outcome_is_logged_once_per_transition(self):
         first = fleetd.watch_cycle(self.args(), cycle=1, now=T0)
@@ -391,9 +392,9 @@ class WatchHeartbeatTest(unittest.TestCase):
         self.assertIn("falling back to commander", self.watch_log_text())
 
     def test_default_heartbeat_minutes_is_ten(self):
-        cfg = json.loads(pathlib.Path(fleetd.workspace_registry_path()).read_text(encoding="utf-8"))
+        cfg = json.loads(pathlib.Path(fleetd.FLEET_TARGETS_FILE).read_text(encoding="utf-8"))
         del cfg["workspaces"][0]["heartbeat_minutes"]
-        pathlib.Path(fleetd.workspace_registry_path()).write_text(json.dumps(cfg), encoding="utf-8")
+        pathlib.Path(fleetd.FLEET_TARGETS_FILE).write_text(json.dumps(cfg), encoding="utf-8")
         fleetd.watch_cycle(self.args(), cycle=1, now=T0)
         five = fleetd.watch_cycle(self.args(), cycle=2, now=T0 + datetime.timedelta(minutes=5))
         self.assertEqual(five["heartbeats"]["pushed"], [])
@@ -536,7 +537,7 @@ class WatchHeartbeatTest(unittest.TestCase):
 
     def card(self, card_id, session, updated_at=None, reported_at=None):
         value = {
-            "id": card_id, "title": "probe", "workspace": "D:\\ws",
+            "id": card_id, "title": "probe", "workspace": "/tmp/ws",
             "workerSessionId": session, "reporterSessionId": "session-lead",
             "status": "running", "round": 1, "owner": "w1",
         }

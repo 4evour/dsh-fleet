@@ -52,7 +52,7 @@ python tools/fleetd.py --help
 python tools/fleetd.py report --task T01 --status verifying \
   --acceptance 2/3 --note "示例：2 项通过，1 项待修" \
   --owner lead --next-action "把失败点发回 worker" \
-  --reporter session-00000000-0000-0000-0000-000000000000
+  --reporter session-<uuid>
 python tools/fleetd.py brief
 ```
 
@@ -68,7 +68,6 @@ python tools/fleetd.py brief
 | `fleetd next` | 只列 3 条「现在该问用户 / 该派」 |
 | `fleetd send <alias> <text>` | 给已有 worker 续派：优先 steer 进当前回合，失败回退 relay 队列；`--queue` 强制走队列 |
 | `fleetd beat --task T01 --note "..."` | 主动心跳：写 `lastBeatAt` + 一句话进度 |
-| `fleetd beat --config off\|dead-only\|all` | 心跳通知开关（默认 `dead-only`：只报 dead，`beat-stale` 只写日志） |
 | `fleetd spawn <alias> --cwd DIR --prompt TEXT` | 新建 worker（DSH Runner） |
 | `fleetd interject <alias> "..."` | 运行中插话：优先原生 steer，失败降级并明确告知 |
 | `fleetd gc` | 只归档超过窗口的 passed 卡（默认 dry-run）；卡住检测用 `sweep`/`patrol` |
@@ -128,7 +127,7 @@ v0.1 有意保持窄：
 
 - 无遥测；除 Tracker 的只读 REST 调用外不联网。
 - `state/`、`logs/`、`*.jsonl`、`.env` 一律不进 git（见 `.gitignore`）。
-- 示例数据全部为合成占位（`session-00000000-…`、`gitlab.example.com`、`D:\work\repo-a`）。
+- 示例数据全部为合成占位（`session-00000000-…`、`gitlab.example.com`、`/srv/repo-a`）。
 
 ## License
 
