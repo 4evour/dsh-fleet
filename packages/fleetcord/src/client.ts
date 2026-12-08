@@ -156,7 +156,7 @@ const ctxRef: { current: ClientContext | undefined } = { current: undefined }
  * a plain page refresh then the host serves client bundles from disk (refresh is
  * enough); if it does not, only a DSH restart reloads them.
  */
-const CLIENT_BUILD_TAG = 'b1228'
+const CLIENT_BUILD_TAG = 'b1229'
 
 const FLEET_CSS = `
 .fleet-root {
@@ -1150,23 +1150,32 @@ function clickFilePath(target: Element): string {
   return ''
 }
 
+/**
+ * Read an optional host service without the inject contract.
+ *
+ * Cordis' context proxy throws `cannot get property "<name>" without inject` for
+ * EVERY service the plugin did not declare in `inject`, so a direct read must
+ * always sit inside its own try/catch — a guard placed after the read is no guard
+ * at all. `ctx.get()` is the inject-free lookup and is tried first; the declared
+ * property face stays as a fallback for hosts whose `get` is unavailable. A
+ * service this host does not provide resolves to undefined, never to a throw.
+ */
+function optionalService<T extends object>(ctx: ClientContext | undefined, name: string): T | undefined {
+  if (ctx === undefined) return undefined
+  try {
+    const looked = ctx.get?.(name)
+    if (looked !== null && typeof looked === 'object') return looked as T
+  } catch {
+    /* the service is optional; fall through to the declared-property face */
+  }
+  let direct: unknown
+  try { direct = (ctx as unknown as Record<string, unknown>)[name] } catch { direct = undefined }
+  return direct !== null && typeof direct === 'object' ? (direct as T) : undefined
+}
+
 /** Host service face; Fleet does not inject it, so read it lazily and optionally. */
 function sidebarRightService(ctx: ClientContext | undefined): SidebarRightService | undefined {
-  if (ctx === undefined) return undefined
-  // Cordis throws when a non-injected service property is read, so try the
-  // inject-free lookup first and contain the direct-property face.
-  try {
-    const looked = ctx.get?.('sidebarRight')
-    if (looked !== null && typeof looked === 'object') return looked as SidebarRightService
-  } catch {
-    /* the service is optional; fall through to the property face */
-  }
-  try {
-    const direct = (ctx as ClientContext & { sidebarRight?: SidebarRightService }).sidebarRight
-    return direct !== null && typeof direct === 'object' ? direct : undefined
-  } catch {
-    return undefined
-  }
+  return optionalService<SidebarRightService>(ctx, 'sidebarRight')
 }
 
 /**
@@ -1327,6 +1336,63 @@ function isSessionMissing(id: string | undefined, sessionIds: string[]): boolean
   return !sessionIds.some((candidate) => sessionIdKey(candidate) === key)
 }
 
+/** What a task-card click opens, and the parent address a subagent retain needs. */
+interface TaskOpenPlan {
+  sessionId: string
+  parentId: string | undefined
+  via: 'worker' | 'reporter'
+}
+
+/**
+ * Which session a task card opens.
+ *
+ * A worker binding still wins: when the panel's snapshot lists that session, the
+ * id is taken from the snapshot so `session-<uuid>` / bare `<uuid>` spellings both
+ * reach `sessions.retain` in the form the host knows; an unlisted worker may be a
+ * subagent the list does not carry, so its raw id is passed through for the host
+ * to resolve through `subagentAddress`. Without a worker binding the card falls
+ * back to the reporting session, but only when that session is really in the
+ * snapshot: `sessions.retain()` throws `unknown session` for an id it does not
+ * know, so an unlisted id must never reach `select()`.
+ */
+function planTaskOpen(
+  task: { workerSessionId?: string; reporterSessionId?: string },
+  sessions: Array<{ id: string }>,
+): TaskOpenPlan | undefined {
+  const worker = typeof task.workerSessionId === 'string' ? task.workerSessionId : ''
+  const reporter = typeof task.reporterSessionId === 'string' ? task.reporterSessionId : ''
+  const listed = (id: string): string | undefined => {
+    if (id === '') return undefined
+    const hit = sessions.find((session) => sessionIdKey(session.id) === sessionIdKey(id))
+    return hit === undefined ? undefined : hit.id
+  }
+  // The parent address follows the same rule: the snapshot spelling when known.
+  const reporterId = listed(reporter) ?? (reporter === '' ? undefined : reporter)
+  if (worker !== '') {
+    return { sessionId: listed(worker) ?? worker, parentId: reporterId, via: 'worker' }
+  }
+  const listedReporter = listed(reporter)
+  if (listedReporter === undefined) return undefined
+  // A reporter is a parent, never its own parent.
+  return { sessionId: listedReporter, parentId: undefined, via: 'reporter' }
+}
+
+/**
+ * Render a subtree, turning a thrown render into one visible line.
+ *
+ * React unmounts the whole panel when a component throws during render, taking
+ * the composer with it; containing the throw keeps the panel (and the host's
+ * input box) alive no matter what an embedded slot does.
+ */
+function containRender(label: string, render: () => unknown): unknown {
+  try {
+    return render()
+  } catch (error) {
+    console.error('[fleetcord] ' + label + ':', error)
+    return h('div', { className: 'fleet-warn' }, label + '：' + (error instanceof Error ? error.message : String(error)))
+  }
+}
+
 /**
  * The center pane must be the SAME conversation the briefing goes into. The host
  * does not hand the main panel a current-session id, so we bind it ourselves via
@@ -1434,7 +1500,9 @@ function focusSession(id: string, options: { select?: boolean; reenter?: boolean
   if (options.select !== false) {
     try { window.localStorage.setItem(SELECTED_KEY, id) } catch { /* private mode */ }
   }
-  const workspace = ctx.get?.('uiWorkspace') as UiWorkspaceService | undefined
+  // `uiWorkspace` is not in `inject` either: read it through the guarded face so
+  // a host composition without that service cannot throw out of this handler.
+  const workspace = optionalService<UiWorkspaceService>(ctx, 'uiWorkspace')
   try {
     if (workspace?.openSession !== undefined) workspace.openSession(id)
     else ctx.sessions.open?.(id)
@@ -1635,7 +1703,7 @@ function TaskList(props: {
         ? reporter !== undefined
           ? '未绑定 worker 会话；点击打开汇报人会话'
           : task.reporterSessionId
-            ? '未绑定 worker 会话；点击尝试打开汇报人会话（未列出）'
+            ? '未绑定 worker 会话；汇报人会话未在列表里，点击不跳转'
             : '汇报未包含 worker 会话；点击不跳转'
         : task.workerSessionId,
     }, sessionLabel))
@@ -2330,17 +2398,17 @@ function FleetPanel(props: PanelProps): unknown {
   const closeDetail = (): void => { setDetailOpen(false) }
 
   const openTask = (task: FleetTask): void => {
-    // 优先用显式的 worker 绑定：宿主可能保留侧栏未列出的 subagent 会话，不能
-    // 因为 sessions 里查不到就否定绑定。卡片没有绑定（老汇报缺「会话」字段）
-    // 时退回汇报人会话，让点击至少落到一个真实会话上，而不是静默什么都不做
-    // ——这正是「点了没反应」的来源。
-    const hasWorker = task.workerSessionId !== ''
-    const target = hasWorker ? task.workerSessionId : (task.reporterSessionId ?? '')
-    if (target === '') return
-    // 打开 worker 时父会话是汇报人；退回汇报人自己时不要再把它自己当父会话。
-    setWorkerParentId(hasWorker ? task.reporterSessionId : undefined)
-    const actual = sessions.find((session) => sessionIdKey(session.id) === sessionIdKey(target))
-    select(actual?.id ?? target)
+    // worker 绑定优先；没有绑定时回退汇报人会话（老汇报缺「会话」字段，或绑定被
+    // 宿主清洗掉）。回退只在会话快照里确实有该会话时才 select：右栏随后会拿这个
+    // id 去 `sessions.retain`，未知 id 只会抛 "sessions.retain: unknown session"。
+    const plan = planTaskOpen(task, sessions)
+    if (plan === undefined) {
+      console.warn('[fleetcord] task card has no openable session:', task.id)
+      return
+    }
+    // worker 绑定用汇报人做父地址；回退到汇报人自己时它就是父，不再自指。
+    setWorkerParentId(plan.parentId)
+    select(plan.sessionId)
   }
 
   const fallback = h('div', { className: 'fleet-warn' },
@@ -2409,7 +2477,43 @@ function FleetPanel(props: PanelProps): unknown {
     ? (selected === undefined ? '' : selected.slice(0, 12))
     : (selectedSession.displayTitle !== undefined && selectedSession.displayTitle !== '' ? selectedSession.displayTitle : selectedSession.id.slice(0, 12))
 
-  const renderDetail = (): unknown => {
+  // A task whose reporter is the pinned commander points at the very session the
+  // center column already renders. Embedding `conversation.content` a second time
+  // would mount a second composer for the same session, so the right column shows
+  // the identity instead of stealing the input box.
+  const rightPaneIsCommander = selected !== undefined
+    && effectiveCommander !== undefined
+    && sessionIdKey(selected) === sessionIdKey(effectiveCommander)
+
+  /**
+   * React only calls a component's own try/catch while BUILDING an element; a
+   * descendant that throws during render unwinds to the nearest error boundary.
+   * The embedded conversation is host code, so the right column needs a real
+   * boundary (same mechanism the center pane already uses) or the whole panel —
+   * composer included — is unmounted.
+   */
+  const detailBoundaryFallback = h('div', { className: 'fleet-warn' },
+    '该会话的原生视图渲染失败（宿主 slot 抛错），右栏已收起这块内容。\n'
+    + '可以先打开它的原生页继续，面板本身和输入框不受影响。',
+    h('div', { style: { marginTop: 8 } }, h('button', {
+      type: 'button',
+      className: 'fleet-filter',
+      style: { width: 'auto', padding: '4px 10px' },
+      onClick: () => { if (selected !== undefined) focusSession(selected, { reenter: false }) },
+    }, '打开该会话原页')))
+
+  const detailBody = (): unknown => {
+    if (rightPaneIsCommander) {
+      return h('div', { className: 'fleet-empty' },
+        '该任务指向的会话就是中栏「主对话」本身（同一会话）。右栏不再重复嵌入，'
+        + '否则同一个会话会挂两个输入框，宿主 composer 会被抢掉。\n可以直接在中栏继续对话。',
+        h('div', { style: { marginTop: 8 } }, h('button', {
+          type: 'button',
+          className: 'fleet-filter',
+          style: { width: 'auto', padding: '4px 10px' },
+          onClick: () => { if (selected !== undefined) focusSession(selected, { reenter: false }) },
+        }, '打开该会话原页')))
+    }
     if (workerBindFailed) {
       return h('div', { className: 'fleet-warn' },
         '无法把该 worker 会话内联绑定到右栏（宿主拒绝 retain；Agent Teams 子会话常见）。',
@@ -2452,8 +2556,12 @@ function FleetPanel(props: PanelProps): unknown {
         style: { flex: '1 1 auto', minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' },
       }, factory),
     ])
-    return h(props.SessionProvider, { session: workerRef }, inner)
+    return h(props.SessionProvider, { session: workerRef },
+      h(SlotBoundary, { fallback: detailBoundaryFallback }, inner))
   }
+
+  /** The right column must never throw into the panel root (that unmounts Fleet). */
+  const renderDetail = (): unknown => containRender('右栏渲染失败', detailBody)
 
   const hiddenSet = new Set(hidden.map(sessionIdKey))
   // Removed cards leave the fleet list immediately; tasks still resolve their
@@ -2686,6 +2794,10 @@ exports.__internals = {
   objectItems,
   DEFAULT_ARCHIVE_HOURS,
   sessionIdKey,
+  planTaskOpen,
+  optionalService,
+  containRender,
+  SlotBoundary,
   openFleetPreview,
   closeFleetPreview,
   hasSidebarSurface,
