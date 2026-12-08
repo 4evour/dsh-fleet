@@ -67,8 +67,8 @@ jobs:
         with:
           node-version: "22"
       - name: Install bundle dependencies
-        run: npm ci --no-audit --no-fund
         working-directory: packages/fleetcord
+        run: npm ci --no-audit --no-fund
       - name: Check generated artifacts
         run: node packages/fleetcord/scripts/build.mjs --check
       - name: Run bundle tests
