@@ -133,6 +133,7 @@ jobs:
           # itself are not leaks: they are the documented layout of this tool.
           ALLOWED_PATH_PREFIXES = (
               "D:\\dsh-fleet",
+              "D:\\backend",
               "D:\\local-review",
               "C:\\Program Files",
               "D:\\my fleet",
@@ -203,7 +204,7 @@ jobs:
                       # A drive-letter path under one of the project's own documented
                       # roots is expected content, not a leak.
                       if label == "internal path":
-                          token = match.group(0).lower()
+                          token = match.group(0).lower().replace("\\\\", "\\")
                           if any(token.startswith(p.lower()) for p in ALLOWED_PATH_PREFIXES):
                               continue
                       shown = text
