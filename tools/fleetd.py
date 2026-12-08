@@ -7,7 +7,7 @@
 # unimplemented while their thin wrappers already pointed at them.
 """fleetd — Fleet sidecar CLI.
 
-Why this exists: the DSH host drains `~/.dsh/dsh-fleet/relay-queue.jsonl` every
+Why this exists: the DSH host drains `~/.dsh/fleetcord/relay-queue.jsonl` every
 1.5 s and injects each line into the target live session. That file bridge lets
 the commander (or any local script) wake conversations without the browser
 cookie. `send` only queues the line: delivery needs the DSH host (plugin loaded)
@@ -28,7 +28,7 @@ Commands
                          register an existing DSH session under an alias (then `send` works)
   spawn <alias> --cwd DIR --title TITLE --prompt TEXT [--task T07]
                          create a new DSH session, register it under <alias>, deliver the
-                         first prompt (file bridge through the dsh-fleet host plugin) and
+                         first prompt (file bridge through the fleetcord host plugin) and
                          bind the created Session to its task card (`workerSessionId`,
                          `status=running`, workspace, reporter; note/acceptance/evidence
                          are report-owned and left alone)
@@ -123,7 +123,7 @@ bridge; this sidecar owns the report parser. It never overwrites a card written 
 `report` (`source="fleetd-report"`): the watch log prints `skipped_report_source=<n>`
 so the migration is observable.
 
-Files owned by this command (all under `<dsh home>/dsh-fleet`):
+Files owned by this command (all under `<dsh home>/fleetcord`):
   state.json          task table; written atomically (tmp + rename) under `state.lock`
                       by both `report` and `parse-reports`
   parse-offsets.json  per-session byte offset + pending line + size/mtime (incremental scan)
@@ -153,10 +153,12 @@ Files owned by this command (all under `<dsh home>/dsh-fleet`):
                       (lastPushedAt/lastState; survives restarts)
 
 Environment overrides (tests / side-by-side verification):
-  DSH_HOME       base dir (default ~/.dsh); state lives in <DSH_HOME>/dsh-fleet
-  FLEET_HOME     override just the dsh-fleet dir
+  FLEET_CONFIG   path to config.json (default ~/.config/fleetcord/config.json)
+  DSH_HOME       base dir (default ~/.dsh); state lives in <DSH_HOME>/fleetcord
+  FLEET_HOME     override just the fleetcord dir
   FLEET_SESSIONS override the session-log directory (default <DSH_HOME>/sessions)
   FLEET_LOCK_TIMEOUT  seconds `report` waits for state.lock (default 10)
+  FLEET_REVIEW_DIR    local review gate directory (default ~/local-review)
 """
 import argparse
 import base64
@@ -199,6 +201,39 @@ def lifecycle():
     import fleet_lifecycle
     return fleet_lifecycle
 
+FLEET_CONFIG_ENV = "FLEET_CONFIG"
+DEFAULT_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "fleetcord", "config.json")
+
+
+def _load_fleet_config():
+    """Read `~/.config/fleetcord/config.json` (or $FLEET_CONFIG); never raise."""
+    path = os.environ.get(FLEET_CONFIG_ENV) or DEFAULT_CONFIG_PATH
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+CONFIG = _load_fleet_config()
+
+
+def config_get(section, key, default=None):
+    """`config_get("tracker", "url")` with empty strings treated as unset."""
+    value = CONFIG.get(section)
+    if isinstance(value, dict):
+        candidate = value.get(key)
+        if candidate is not None and candidate != "":
+            return candidate
+    return default
+
+
+def _config_path(section, key, default=""):
+    value = config_get(section, key, default)
+    return os.path.expanduser(str(value)) if value else ""
+
+
 DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
 HOME = os.environ.get("FLEET_HOME") or os.path.join(DSH_HOME, "dsh-fleet")
 SESSIONS = os.environ.get("FLEET_SESSIONS") or os.path.join(DSH_HOME, "sessions")
@@ -213,7 +248,7 @@ SPAWN_RESULT = os.path.join(HOME, "spawn-result.jsonl")
 SPAWN_PENDING = os.path.join(HOME, "spawn-pending.jsonl")
 MAX_SPAWN_PROMPT = 64 * 1024
 MAX_SPAWN_TITLE = 200
-SPAWN_ALIAS_RE = re.compile(r"^[a-z0-9\u4e00-\u9fa5][a-z0-9_\-\u4e00-\u9fa5]{0,31}$")
+SPAWN_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 TARGETS_FILE = (os.environ.get("FLEET_TARGETS")
                 or os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets.json"))
 
@@ -778,7 +813,7 @@ def command_register(args):
 #
 # fleetd cannot call the host's HTTPS routes (they are fenced by the signed
 # connection cookie), so it appends one request line to `spawn-queue.jsonl`.
-# The dsh-fleet host plugin drains that file, calls the internal
+# The fleetcord host plugin drains that file, calls the internal
 # `sessionController` service (create -> resolveAgent -> rename -> prompt) and
 # appends one result line to `spawn-result.jsonl`. This process waits for that
 # line, verifies the session log became addressable, then reuses `register`.
@@ -949,6 +984,10 @@ def derive_spawn_task_id(explicit, alias, title):
 
     `None` means nothing identified a card; the clause then keeps `<Txx>` and
     `spawn` prints a hint instead of guessing a task id that does not exist.
+
+    `source` matters beyond the prompt: only `explicit` and `alias` may WRITE a
+    card (`card_bind_task_id`). A title that merely mentions T123 ("帮 T123 补
+    测试") must not rebind or revive that card's state.
     """
     if isinstance(explicit, str) and explicit.strip() != "":
         return normalize_task_id(explicit), "explicit"
@@ -959,6 +998,18 @@ def derive_spawn_task_id(explicit, alias, title):
     if match is not None:
         return "T" + match.group(1), "title"
     return None, "none"
+
+
+# Sources allowed to create/update a card: the operator named the task (--task),
+# or the alias IS the task id (`spawn t169`). A title mention is not a selection.
+CARD_BIND_TASK_SOURCES = ("explicit", "alias")
+
+
+def card_bind_task_id(task_id, task_source):
+    """Task id this spawn may write to, or None when only the clause may use it."""
+    if task_id is None or task_source not in CARD_BIND_TASK_SOURCES:
+        return None
+    return task_id
 
 
 def report_clause(task_id):
@@ -992,6 +1043,10 @@ def command_spawn(args):
 
     task_id, task_source = derive_spawn_task_id(
         getattr(args, "task", None), args.alias, args.title)
+    # Only an operator-selected task (--task) or the `spawn t169` convention may
+    # write a card. A title mention still feeds the clause, but must not rebind
+    # or revive a card the user never pointed at.
+    bind_task_id = card_bind_task_id(task_id, task_source)
     no_clause = bool(getattr(args, "no_report_clause", False))
     if not no_clause:
         prompt = inject_report_clause(prompt, task_id)
@@ -1003,6 +1058,9 @@ def command_spawn(args):
     if not no_clause and task_id is None:
         print("spawn: task id not derived from alias/title; the clause uses %s — "
               "pass --task Txx or edit the prompt" % REPORT_CLAUSE_PLACEHOLDER, file=sys.stderr)
+    elif bind_task_id is None and task_id is not None:
+        print("spawn: card %s NOT bound — the task id came from the title only; "
+              "pass --task %s to bind it" % (task_id, task_id), file=sys.stderr)
 
     request = build_spawn_request(
         args.alias, args.cwd, args.title, prompt,
@@ -1019,9 +1077,9 @@ def command_spawn(args):
     if args.dry_run:
         _reject_spawn_alias_conflict(load_targets(), request["alias"], request["sessionId"], args.force)
         payload = {"ok": True, "dryRun": True, "queue": SPAWN_QUEUE, "request": request,
-                   "reportClause": clause}
-        if task_id is not None:
-            payload["card"] = {"taskId": task_id, "action": "would-bind",
+                   "reportClause": clause, "cardBinding": bind_task_id}
+        if bind_task_id is not None:
+            payload["card"] = {"taskId": bind_task_id, "action": "would-bind",
                                "workerSessionId": request["sessionId"]}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1031,9 +1089,12 @@ def command_spawn(args):
                 print("report clause: off (--no-report-clause)")
             else:
                 print("report clause: task=%s (from %s)" % (clause["taskId"], task_source))
-            if task_id is not None:
+            if bind_task_id is not None:
                 print("card: %s would get workerSessionId=%s"
-                      % (task_id, request["sessionId"]))
+                      % (bind_task_id, request["sessionId"]))
+            elif task_id is not None:
+                print("card: none (task %s came from the title; pass --task to bind)"
+                      % task_id)
             print("----- first prompt (%d chars, %d UTF-16 units) -----"
                   % (len(prompt), _utf16_len(prompt)))
             print(prompt)
@@ -1044,6 +1105,7 @@ def command_spawn(args):
 
     # Reserve the alias before any host side effect: a concurrent spawn of the
     # same alias fails here instead of creating a second Session.
+    spawn_started_at = iso_now()
     previous, _ = register_alias(request["alias"], request["sessionId"], force=args.force)
     # A retry of the same reservation must roll back to the state before the
     # FIRST attempt, otherwise the reservation itself is restored as "old value".
@@ -1099,7 +1161,7 @@ def command_spawn(args):
                              ensure_ascii=False, indent=2))
         else:
             print("spawn: %s" % message, file=sys.stderr)
-            print("  check: DSH is running with the rebuilt dsh-fleet plugin (spawn-queue support); "
+            print("  check: DSH is running with the rebuilt fleetcord plugin (spawn-queue support); "
                   "restart DSH once after deploy.", file=sys.stderr)
             print("  retry (idempotent): fleetd spawn %s --cwd %s --title %s --prompt ... --reuse-session-id %s"
                   % (request["alias"], shlex.quote(request["cwd"]), shlex.quote(request["title"]),
@@ -1158,6 +1220,8 @@ def command_spawn(args):
 
     payload = _spawn_result_payload(request, result)
     payload["reportClause"] = clause
+    # Which card this spawn may write (None = title-only mention, not bound).
+    payload["cardBinding"] = bind_task_id
     if not bind_alias(request["alias"], session_id, expected=request["sessionId"]):
         drop_pending(request["id"])
         payload["ok"] = False
@@ -1175,24 +1239,42 @@ def command_spawn(args):
     # Bind the created Session to its card in the same success path as the alias:
     # the board opens `workerSessionId` on a card click, and a spawn that only
     # registered an alias left every new card pointing at the reporter instead.
-    if task_id is not None:
+    if bind_task_id is not None:
         try:
             card_result = bind_spawn_card(
-                task_id, session_id, title=payload["title"], workspace=request["cwd"])
+                bind_task_id, session_id, title=payload["title"], workspace=request["cwd"],
+                spawn_started_at=spawn_started_at)
         except (FleetdError, OSError) as error:
-            payload["card"] = {"ok": False, "taskId": task_id, "error": str(error)}
-            print("spawn: Session created but card %s was not bound: %s" % (task_id, error),
+            payload["card"] = {"ok": False, "taskId": bind_task_id, "error": str(error)}
+            print("spawn: Session created but card %s was not bound: %s" % (bind_task_id, error),
                   file=sys.stderr)
-            print("  bind it later with: fleetd report --task %s --status running --worker %s"
-                  % (task_id, session_id), file=sys.stderr)
+            print("  bind it later with: fleetd report --task %s --status running --worker %s "
+                  "--title %s --workspace %s --force"
+                  % (bind_task_id, session_id, shlex.quote(payload["title"]),
+                     shlex.quote(request["cwd"])), file=sys.stderr)
         else:
+            card_warnings = list(card_result.get("warnings") or [])
             payload["card"] = {
                 "ok": True,
                 "taskId": card_result["taskId"],
                 "created": card_result["created"],
+                "written": bool(card_result.get("written")),
                 "workerSessionId": card_result["task"].get("workerSessionId"),
+                "workerBound": bool(card_result.get("workerBound")),
+                "workerRejected": card_result.get("workerRejected"),
                 "changed": card_result["changed"],
+                "warnings": card_warnings,
             }
+            for warning in card_warnings:
+                print("spawn: card %s warning: %s" % (bind_task_id, warning), file=sys.stderr)
+            current_worker = card_result["task"].get("workerSessionId") or ""
+            if card_result.get("workerRejected"):
+                print("spawn: card %s keeps no worker binding (%s): the host would clear it; "
+                      "the card still opens this Session through reporterSessionId"
+                      % (bind_task_id, card_result["workerRejected"]), file=sys.stderr)
+            elif current_worker != "" and session_key(current_worker) != session_key(session_id):
+                print("spawn: card %s keeps its existing worker %s (not re-pointed at %s)"
+                      % (bind_task_id, current_worker, session_id), file=sys.stderr)
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -1203,14 +1285,30 @@ def command_spawn(args):
             print("  report clause: task=%s (from %s)" % (clause["taskId"], clause["source"]))
         else:
             print("  report clause: off (--no-report-clause)")
-        if task_id is None:
-            print("  card:  none (no task id derived; pass --task Txx to bind a card)")
+        if bind_task_id is None:
+            if task_id is None:
+                print("  card:  none (no task id derived; pass --task Txx to bind a card)")
+            else:
+                print("  card:  none (task %s came from the title; pass --task %s to bind it)"
+                      % (task_id, task_id))
         elif payload.get("card", {}).get("ok"):
-            print("  card:  %s %s (workerSessionId=%s)"
-                  % ("created" if payload["card"]["created"] else "updated",
-                     payload["card"]["taskId"], session_id))
+            card = payload["card"]
+            bound = card.get("workerSessionId") or ""
+            if card.get("workerRejected"):
+                print("  card:  %s has NO worker binding (%s)"
+                      % (card["taskId"], card["workerRejected"]))
+            elif bound != "" and session_key(bound) != session_key(session_id):
+                print("  card:  %s keeps its existing worker %s"
+                      % (card["taskId"], bound))
+            elif card.get("written"):
+                print("  card:  %s %s (workerSessionId=%s)"
+                      % ("created" if card["created"] else "updated",
+                         card["taskId"], bound or session_id))
+            else:
+                print("  card:  %s already bound to %s (left unchanged)"
+                      % (card["taskId"], bound or session_id))
         else:
-            print("  card:  %s NOT bound (see the warning above)" % task_id)
+            print("  card:  %s NOT bound (see the warning above)" % bind_task_id)
         print("  registered in %s" % TARGETS_FILE)
         print("  next:  fleetd send %s <task text>" % request["alias"])
     return 0
@@ -1244,17 +1342,56 @@ def clear_stale_card_marks(task):
         task.pop(key, None)
 
 
+def restore_report_fields_from_ledger(task, entry, note=True, evidence=True,
+                                      workspace=True, waiting_on=True):
+    """Restore report-owned fields that only `report-authority.json` still has.
+
+    The host's state POST rebuilds a card from its whitelist and drops unknown
+    fields, so `note` / `evidence` / `workspace` / `waiting_on` can survive only
+    in the sidecar ledger. A value present on the card always wins; the ledger
+    only fills gaps. Without this, a re-spawn that re-anchors the ledger would
+    overwrite those fields with a card that no longer carries them.
+
+    The flags let a writer that explicitly sets a field skip its restoration
+    (`report --note ""` must not be refilled from the ledger copy).
+    """
+    if not isinstance(entry, dict):
+        return
+    if note and not task.get("note") and isinstance(entry.get("note"), str):
+        task["note"] = entry["note"]
+        if isinstance(entry.get("noteAt"), str):
+            task["noteAt"] = entry["noteAt"]
+    if evidence and not task.get("evidence") and isinstance(entry.get("evidence"), list):
+        task["evidence"] = [dict(item) for item in entry["evidence"] if isinstance(item, dict)]
+    if workspace and not task.get("workspace") and isinstance(entry.get("workspace"), str):
+        task["workspace"] = entry["workspace"]
+    if waiting_on and not task.get("waiting_on") and isinstance(entry.get("waiting_on"), str):
+        task["waiting_on"] = entry["waiting_on"]
+
+
 def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
-                      reporter=None, now_iso=None):
+                      reporter=None, now_iso=None, authority_entry=None,
+                      spawn_started_at=None, commander=None, info=None):
     """Merge one spawn binding into `state["tasks"]`; returns (task, before, changed).
 
     Only binding-owned fields are written: `workerSessionId`, `status` and
     `reporterSessionId` (plus `title`/`workspace` when the caller named them).
     `note`, `acceptance` and `evidence` are report-owned and never touched, so a
     repeated spawn (or the retry printed after a timeout) cannot erase a report.
-    Marks from the previous round (`archivedAt`, `userConfirmed*`, `stale*`) are
-    dropped: a re-spawn is a new round, and an old confirmation must not authorize
-    archiving the running card.
+    Report-owned fields missing from the card are restored from `authority_entry`
+    first (the ledger copy) before the re-anchor overwrites it.
+
+    `spawn_started_at` protects the race the other way: the host prompts the
+    worker before this bind runs, so a report can land in between. If the card
+    already moved after the spawn started, or already names this Session as its
+    worker/reporter, the bind keeps that status and its marks and only fills a
+    missing binding instead of resetting the card to `running`.
+
+    A binding the host would immediately blank is never written: the same
+    `worker_bind_rejection` rule as `backfill-worker` runs against the merged
+    card, so a Session that is this card's own reporter or the commander is left
+    unbound and `info["workerRejected"]` says why. Writing it anyway would look
+    bound now and silently disappear on the next host state POST.
     """
     now_iso = now_iso or iso_now()
     tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
@@ -1266,36 +1403,115 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
     before = dict(existing) if existing is not None else None
     task = dict(existing) if existing is not None else {}
     task["id"] = existing.get("id") if existing is not None else task_id
+    if existing is not None:
+        restore_report_fields_from_ledger(task, authority_entry)
+    previous_worker = ""
+    in_flight = False
+    if before is not None:
+        raw_worker = before.get("workerSessionId")
+        previous_worker = raw_worker.strip() if isinstance(raw_worker, str) else ""
+        if previous_worker != "" and session_key(previous_worker) == session_key(session_id):
+            in_flight = True
+        previous_reporter = before.get("reporterSessionId")
+        if (isinstance(previous_reporter, str) and previous_reporter.strip() != ""
+                and session_key(previous_reporter.strip()) == session_key(session_id)):
+            in_flight = True
+        updated = before.get("updatedAt")
+        if (isinstance(updated, str) and isinstance(spawn_started_at, str)
+                and updated.endswith("Z") and spawn_started_at.endswith("Z")
+                and updated > spawn_started_at):
+            in_flight = True
+
+    def bind_worker():
+        """Write the binding only when the host would keep it; returns the reason."""
+        rejection = worker_bind_rejection(session_id, task, commander=commander)
+        if rejection is not None:
+            return rejection
+        task["workerSessionId"] = session_id
+        return None
+
     clean_title = title.strip() if isinstance(title, str) else ""
+    rejected = None
+    bound_now = False
     if existing is None:
         task["title"] = clean_title or task_id
         task["workspace"] = workspace or ""
         task["acceptance"] = {"passed": 0, "failed": 0}
         task["round"] = 1
         task["source"] = SPAWN_CARD_SOURCE
+        task["status"] = "running"
+        if isinstance(reporter, str) and reporter.strip() != "":
+            task["reporterSessionId"] = reporter.strip()
+        rejected = bind_worker()
+        bound_now = rejected is None
+        task.setdefault("workerSessionId", "")
+        task["updatedAt"] = now_iso
+    elif in_flight:
+        # A report (or the same Session's earlier bind) landed first: keep its
+        # status and lifecycle marks, only fill a binding nobody wrote yet.
+        if not isinstance(task.get("reporterSessionId"), str) or task.get("reporterSessionId") == "":
+            if isinstance(reporter, str) and reporter.strip() != "":
+                task["reporterSessionId"] = reporter.strip()
+                task["updatedAt"] = now_iso
+        if previous_worker == "" and not task.get("workerSessionId"):
+            rejected = bind_worker()
+            bound_now = rejected is None
+            if bound_now:
+                task["updatedAt"] = now_iso
     else:
         if clean_title != "":
             task["title"] = clean_title
         if isinstance(workspace, str) and workspace.strip() != "":
             task["workspace"] = workspace
-    clear_stale_card_marks(task)
-    task["workerSessionId"] = session_id
-    task["status"] = "running"
-    if isinstance(reporter, str) and reporter.strip() != "":
-        task["reporterSessionId"] = reporter.strip()
-    task["updatedAt"] = now_iso
+        clear_stale_card_marks(task)
+        task["status"] = "running"
+        # A re-spawn opens a NEW round. The commander wake-up is deduped on
+        # `taskId:round`, and the injected report clause carries no --round, so
+        # keeping the old round would reuse a key that was already `sent` and the
+        # new round's completion would never wake the commander.
+        try:
+            previous_round = int(before.get("round") or 0)
+        except (TypeError, ValueError):
+            previous_round = 0
+        task["round"] = previous_round + 1
+        # `waiting_on` is routing state for the PREVIOUS round: a card that was
+        # waiting on the user would otherwise be classified as ask_user while a
+        # fresh worker is running. The in-flight branch keeps it (a report that
+        # landed already owns this round).
+        task.pop("waiting_on", None)
+        if isinstance(reporter, str) and reporter.strip() != "":
+            task["reporterSessionId"] = reporter.strip()
+        rejected = bind_worker()
+        bound_now = rejected is None
+        task.setdefault("workerSessionId", "")
+        task["updatedAt"] = now_iso
+    if info is not None:
+        info["workerRejected"] = rejected
+        info["workerBound"] = bound_now
+        info["workerSessionId"] = task.get("workerSessionId") or ""
     changed = sorted(key for key in set(before or {}) | set(task)
                      if (before or {}).get(key) != task.get(key))
     return task, before, changed
 
 
 def bind_spawn_card(task_id, session_id, title=None, workspace=None, reporter=None,
-                    dry_run=False, lock_timeout=None):
+                    lock_timeout=None, spawn_started_at=None):
     """Read-modify-write the spawn card under `state.lock`; returns a result dict.
 
     `reporter` defaults to `state.commanderSessionId` (the console that ran
-    `spawn`). A card write failure must not turn a created Session into a failed
-    spawn: the caller warns and exits 0, and the alias stays addressable.
+    `spawn`). `spawn_started_at` is the ISO timestamp taken when `spawn` began:
+    a card updated after it (or already naming this Session) is treated as a
+    report that landed while the host was prompting the worker, so the bind does
+    not reset it. A card write failure must not turn a created Session into a
+    failed spawn: the caller warns and exits 0, and the alias stays addressable.
+
+    After a successful write the card is re-anchored in `report-authority.json`.
+    The host's state POST may drop `source`; without the anchor a re-spawned
+    `report` card would lose its "fleetd owns this card" proof (`reportedAt`
+    must equal `updatedAt`), and a later chat block could overwrite the new
+    round. The anchor is the card's OWN `updatedAt`, not `now_iso`: the in-flight
+    path can legitimately keep the previous timestamp (a report already landed),
+    and anchoring at `now_iso` would leave the ledger describing no card.
     """
     task_id = normalize_task_id(task_id)
     timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
@@ -1304,28 +1520,58 @@ def bind_spawn_card(task_id, session_id, title=None, workspace=None, reporter=No
             raw_before = _read_state_bytes()
             state = _decode_state(raw_before)
             now_iso = iso_now()
+            warnings = []
+            info = {}
+            commander = state.get("commanderSessionId")
             resolved_reporter = reporter
             if resolved_reporter is None:
-                resolved_reporter = state.get("commanderSessionId")
+                resolved_reporter = commander
             task, before, changed = spawn_card_update(
                 state, task_id, session_id, title=title, workspace=workspace,
                 reporter=resolved_reporter, now_iso=now_iso,
+                authority_entry=load_report_authority().get(task_id),
+                spawn_started_at=spawn_started_at, commander=commander, info=info,
             )
             result = {
                 "ok": True,
-                "dryRun": bool(dry_run),
                 "taskId": task["id"],
                 "created": before is None,
                 "changed": changed,
                 "before": before,
                 "task": task,
                 "stateFile": state_path(),
+                "warnings": warnings,
                 "attempts": attempt,
+                "written": False,
+                "workerRejected": info.get("workerRejected"),
+                "workerBound": bool(info.get("workerBound")),
+                "workerSessionId": info.get("workerSessionId") or "",
             }
-            if dry_run:
+
+            def reanchor():
+                """Point the ledger at the card, but only for a real fleetd write.
+
+                Claiming ownership of a card this spawn did not bind would make
+                chat reports skip it (the card would stop tracking its own
+                status/note), so an unbound or foreign-worker card keeps whatever
+                ownership it already had.
+                """
+                if not (info.get("workerBound")
+                        or task.get("source") in ("fleetd-report", SPAWN_CARD_SOURCE)):
+                    return
+                if report_authority_covers(load_report_authority().get(task_id), task):
+                    return
+                remember_report_authority(task_id, task.get("updatedAt") or now_iso,
+                                          state["tasks"], warnings, task)
+
+            if not changed:
+                # The card already carries everything this bind would write.
+                reanchor()
                 return result
             _replace_task_in_state(state, task, now_iso)
             if _write_state_atomic(state, guard_raw=raw_before):
+                result["written"] = True
+                reanchor()
                 return result
         raise FleetdError("state.json kept changing; gave up after %d attempts"
                           % REPORT_WRITE_ATTEMPTS)
@@ -1375,7 +1621,9 @@ def match_worker_alias(title, exact, normalized):
     if key == "":
         return None, None, None, "empty-title"
     candidates = normalized.get(key) or []
-    if len({session_id for _alias, session_id in candidates}) > 1:
+    # `session-abc` and `abc` are the same Session; only distinct Sessions make
+    # the match ambiguous, otherwise one alias spelling would block the bind.
+    if len({session_key(str(session_id)) for _alias, session_id in candidates}) > 1:
         return None, None, None, "ambiguous-alias"
     if candidates:
         alias, session_id = candidates[0]
@@ -1450,12 +1698,41 @@ def plan_worker_backfill(tasks, targets, index=None, commander=None):
     return plan
 
 
+def load_targets_strict():
+    """`load_targets()` for writers: malformed JSON is an environment error, not a traceback.
+
+    `load_targets` deliberately returns {} on OSError so read-only callers keep
+    working; a `backfill-worker --apply` must not plan against a half-read alias
+    table, so this variant raises `FleetdError` with the path and a hint.
+    """
+    try:
+        with open(TARGETS_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        raise FleetdError("cannot read %s: %s" % (TARGETS_FILE, error))
+    except ValueError as error:
+        raise FleetdError("%s is not valid JSON (%s); fix or restore it, then retry"
+                          % (TARGETS_FILE, error))
+    if not isinstance(data, dict):
+        raise FleetdError("%s must contain a JSON object mapping alias -> session id"
+                          % TARGETS_FILE)
+    return data
+
+
 def run_worker_backfill(targets, dry_run=True, lock_timeout=None):
     """Plan and (unless `dry_run`) fill empty worker bindings; returns counts.
 
     The whole read-modify-write happens under `state.lock` with the same
     optimistic guard as the other state writers, so a card a worker bound while
     the plan was computed is re-read as "already bound" instead of overwritten.
+
+    The alias table is re-read INSIDE the lock and the fresh copy wins: `spawn`/
+    `register` rewrite `targets.json` under `targets.lock` without touching
+    `state.lock`, so a snapshot taken before the lock could bind a card to a
+    Session the operator has already re-pointed. `targetsSnapshotUsed` records
+    whether the caller's snapshot was stale.
     """
     timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
     with file_lock(state_lock_path(), timeout=timeout):
@@ -1464,14 +1741,17 @@ def run_worker_backfill(targets, dry_run=True, lock_timeout=None):
             state = _decode_state(raw_before)
             tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
             index = session_dir_index()
+            fresh_targets = load_targets_strict()
+            stale_snapshot = isinstance(targets, dict) and fresh_targets != targets
             plan = plan_worker_backfill(
-                tasks, targets, index=index, commander=state.get("commanderSessionId"))
+                tasks, fresh_targets, index=index, commander=state.get("commanderSessionId"))
             cards = sum(1 for task in tasks if isinstance(task, dict))
             result = {
                 "ok": index is not None,
                 "dryRun": bool(dry_run),
                 "stateFile": state_path(),
                 "targetsFile": TARGETS_FILE,
+                "targetsSnapshotUsed": "fresh" if stale_snapshot else "caller",
                 "sessionsScanned": index is not None,
                 "refused": None if index is not None else "session-index-unavailable",
                 "before": {"cards": cards, "bound": plan["alreadyBound"],
@@ -1524,8 +1804,8 @@ def command_backfill_worker(args):
             stream.reconfigure(errors="backslashreplace")
         except (AttributeError, ValueError):
             pass
-    targets = load_targets()
     try:
+        targets = load_targets_strict()
         result = run_worker_backfill(targets, dry_run=not getattr(args, "apply", False))
     except (FleetdError, OSError) as error:
         print("backfill-worker: %s" % error, file=sys.stderr)
@@ -1534,8 +1814,10 @@ def command_backfill_worker(args):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print("state:   %s" % result["stateFile"])
-        print("targets: %s (%d aliases)" % (result["targetsFile"],
-                                            len(worker_alias_index(targets)[0])))
+        print("targets: %s (%d aliases, %s)"
+              % (result["targetsFile"], len(worker_alias_index(targets)[0]),
+                 "re-read under the state lock" if result.get("targetsSnapshotUsed") == "fresh"
+                 else "caller snapshot"))
         print("sessions: %s" % ("scanned" if result["sessionsScanned"]
                                else "UNAVAILABLE (%s)" % SESSIONS))
         print("before:  %d cards, bound=%d unbound=%d"
@@ -1565,8 +1847,9 @@ def command_backfill_worker(args):
     return 0
 
 
+
 # ---------------------------------------------------------------------------
-# Report parser (ported 1:1 from packages/dsh-fleet/src/index.ts)
+# Report parser (ported 1:1 from packages/fleetcord/src/index.ts)
 #
 # Semantics that must stay byte-compatible with the host implementation:
 #   heading  `**汇报 · T01 标题** · `状态` · 时间`
@@ -1739,9 +2022,10 @@ def upsert_reports(tasks, reports, session_id, now_iso, event_seq=None, index=No
     for report in reports:
         task_id = report["taskId"]
         existing = by_id.get(task_id)
-        if respect_reported and existing is not None and (
-                existing.get("source") == "fleetd-report"
-                or report_authority_covers(authority.get(task_id), existing)):
+        # One predicate for both fleetd writers: `report` and `spawn` own their
+        # cards, so a chat block may neither overwrite one nor (via the cap
+        # below) evict one.
+        if respect_reported and existing is not None and report_owned_task(existing, authority):
             if stats is not None:
                 stats["skipped_report_source"] = stats.get("skipped_report_source", 0) + 1
             continue
@@ -2417,26 +2701,16 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
 
     task = dict(existing) if existing is not None else {}
     task["id"] = existing.get("id") if existing is not None else task_id
-    # `note`/`evidence` are report-owned but not in the host's task whitelist:
-    # a state POST drops them. Restore them from the sidecar ledger before
-    # applying this write so the card does not lose information silently.
+    # `note`/`evidence`/`workspace`/`waiting_on` are report-owned but not in the
+    # host's task whitelist: a state POST drops them. Restore them from the
+    # sidecar ledger before applying this write so the card does not lose
+    # information silently; an explicitly passed field always wins.
     if existing is not None:
-        authority_entry = load_report_authority().get(task_id) or {}
-        if note is None and not task.get("note") and isinstance(authority_entry.get("note"), str):
-            task["note"] = authority_entry["note"]
-            if isinstance(authority_entry.get("noteAt"), str):
-                task["noteAt"] = authority_entry["noteAt"]
-        if evidence is None and not task.get("evidence") and isinstance(authority_entry.get("evidence"), list):
-            task["evidence"] = [dict(item) for item in authority_entry["evidence"]
-                                if isinstance(item, dict)]
-        # `workspace` / `waiting_on` are report-owned too (not in the host
-        # whitelist). The host normalizes a missing value to "" — treat that as
-        # "missing", not as the user clearing it; an explicit `workspace=""` /
-        # `waiting_on=""` still wins because `workspace`/`waiting_on` is not None.
-        if workspace is None and not task.get("workspace") and isinstance(authority_entry.get("workspace"), str):
-            task["workspace"] = authority_entry["workspace"]
-        if waiting_on is None and not task.get("waiting_on") and isinstance(authority_entry.get("waiting_on"), str):
-            task["waiting_on"] = authority_entry["waiting_on"]
+        restore_report_fields_from_ledger(
+            task, load_report_authority().get(task_id),
+            note=note is None, evidence=evidence is None,
+            workspace=workspace is None, waiting_on=waiting_on is None,
+        )
     if title is not None:
         title = title.strip()
         if title == "":
@@ -2587,16 +2861,17 @@ def report_authority_covers(entry, task):
 
 
 def report_owned_task(task, authority):
-    """True when `task` belongs to the explicit `fleetd report` command.
+    """True when `task` is owned by a fleetd writer (not a chat report).
 
-    Accepts the same two proofs as the parser's skip rule: the `source` field
-    (durable until the host's state POST rebuilds the card from its whitelist)
-    and the sidecar-owned `report-authority.json` entry. The 200-card cap uses
-    this too, so trimming can never evict a report card.
+    Both fleetd writers own their cards: `report` (explicit fields) and `spawn`
+    (worker binding). Accepts the same two proofs as the parser's skip rule: the
+    `source` field (durable until the host's state POST rebuilds the card from
+    its whitelist) and the sidecar-owned `report-authority.json` entry. The
+    200-card cap uses this too, so trimming can never evict a fleetd card.
     """
     if not isinstance(task, dict):
         return False
-    if task.get("source") == "fleetd-report":
+    if task.get("source") in ("fleetd-report", SPAWN_CARD_SOURCE):
         return True
     task_id = str(task.get("id", "")).upper()
     return report_authority_covers(authority.get(task_id), task)
@@ -5749,8 +6024,12 @@ NEXT_LIMIT = 3
 OVERVIEW_TODO_LIMIT = 5
 OVERVIEW_FILE = "overview.md"
 # 工作区根目录：库里其他命令（watch/inbox/threads）也读它，别删。
-FLEET_WORKSPACE = (os.environ.get("FLEET_WORKSPACE")
-                   or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+FLEET_WORKSPACE = os.path.expanduser(
+    str(os.environ.get("FLEET_WORKSPACE") or _config_path("core", "workspace") or HOME))
+# Legacy name for the workspace registry the watch reads; the shared
+# tests patch it directly, and it mirrors _watch_targets_path().
+FLEET_TARGETS_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
+
 # waiting_on 的合法值："" = 无（不等人）。中英文写法都收。
 WAITING_ON_VALUES = {"user": "用户", "dev": "dev 环境", "prod": "生产环境", "": "无"}
 WAITING_ON_ALIASES = {
@@ -5775,9 +6054,9 @@ EVENT_LABELS = {
 }
 # 硬规矩（与仓库级规则一致；改这里要同步 docs/orchestrator-protocol.md §11）。
 BRIEF_HARD_RULES = (
-    "评审命令按仓库：后端 MR 在 fofa/core/backend/backend 的 MR 评论下 /code-review-by-mr，"
-    "前端在 fofa/core/frontend/fofa-frontend-v5；项目路径写错就是白等。",
-    "推送前必须本地 review：python D:\\local-review\\review.py --repo <仓库根> --base auto "
+    "评审命令按仓库：在对应 MR 的评论下用 /code-review-by-mr 发起评审；"
+    "项目/仓库路径写错就是白等。",
+    "推送前必须本地 review：python <review-dir>/review.py --repo <仓库根> --base auto "
     "--prelint --gates --gates-enforce --json（fleetd review 默认已带 --gates/--gates-enforce，"
     "与 CI 同门禁；仅预览可用 --no-gates，结果不能代表 CI 放行）；只有 exit 0 才能推，"
     "exit 2 改完重跑，exit 1/3 = 未验证（不得声称已评审）。",
@@ -5925,7 +6204,7 @@ def card_waiting_on(task):
 def workspace_registry_path():
     override = os.environ.get("FLEET_WORKSPACES_FILE")
     if isinstance(override, str) and override.strip() != "":
-        return override.strip()
+        return os.path.expanduser(override.strip())
     return os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
 
 
@@ -5961,7 +6240,7 @@ WORKSPACE_DIR_PREFIX = "--"
 
 
 def _split_workspace_dir(name):
-    """`--D-dsh-fleet--` -> ("D:", ["dsh", "fleet"])；不是工作区目录名就返回 None。"""
+    """`--D-fleetcord--` -> ("D:", ["dsh", "fleet"])；不是工作区目录名就返回 None。"""
     text = str(name or "")
     if not (text.startswith(WORKSPACE_DIR_PREFIX) and text.endswith(WORKSPACE_DIR_PREFIX)
             and len(text) > 4):
@@ -6079,7 +6358,7 @@ def build_ls_row(task, now=None):
 
 def _ls_group_label(path, registry_by_path):
     label = workspace_label(path, registry_by_path)
-    if label.endswith("dsh-fleet") or label == "dsh-fleet":
+    if label.endswith("fleetcord") or label == "fleetcord":
         return "Fleet 自身"
     return label
 
@@ -6558,7 +6837,7 @@ def build_workspace_row(name, path, active, zombies, now):
     # 「正在做什么」优先说最该被看到的那张：等你回话 > 等你派 > 等环境 > 在跑。
     ordered = [card for action in ACTION_ORDER for card in by_action[action]]
     top = ordered[0] if ordered else max(active, key=lambda card: card.get("updatedMs") or 0)
-    # 不在这里贴 MR 结论：卡片可能属于别的工作区（如 dsh-fleet 卡备注里提到 !1222），
+    # 不在这里贴 MR 结论：卡片可能属于别的工作区（如 fleetcord 卡备注里提到 !1222），
     # 贴上去会误导；打回/流水线事实只用于分类与「为什么能派」。
     doing = _short(top["title"], 30)
     if len(active) > 1:
@@ -6970,7 +7249,6 @@ def command_brief(args):
     return 0
 
 
-FLEET_TARGETS_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
 INBOX_STATE_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "inbox_state.json")
 DEPLOY_JOB_RE = re.compile(r"deploy|release|publish", re.I)
 
@@ -7176,8 +7454,10 @@ def command_req(args):
 
 
 def _workspaces_config():
+    # One resolver for every consumer: FLEET_WORKSPACES_FILE must also apply to
+    # the watch loop, not only to the overview/ls display path.
     try:
-        with open(FLEET_TARGETS_FILE, encoding="utf-8-sig") as handle:
+        with open(workspace_registry_path(), encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         data = {}
@@ -8324,7 +8604,7 @@ def dsh_browser_secret():
     except OSError as exc:
         raise DshApiError("读不到 DSH 凭据文件 %s：%s" % (path, exc))
     match = re.search(
-        r"client-connection/browser-session:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+sec" r"ret:\s*([A-Za-z0-9_-]+)",
+        r"client-connection/browser-session:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+secret:\s*([A-Za-z0-9_-]+)",
         text,
     )
     if not match:
@@ -8745,11 +9025,11 @@ def _minutes_since(stamp):
 
 
 # ---------------------------------------------------------------------------
-# `fleetd review`：本地 review 门禁（包装 D:\local-review\review.py）
+# `fleetd review`：本地 review 门禁（包装 <review-dir>/review.py）
 #
 # 机制：review.py 按 `config.json` 的 `match` 前缀找仓库条目并跑该条目的 prelint；
-# 未命中就 fail-closed 退 3（不调模型）。`catch-all` 条目用 `D:\` 前缀兜住所有
-# D 盘仓库，靠「最长前缀优先」不会抢走已登记仓库，保证「未登记」最差也有
+# 未命中就 fail-closed 退 3（不调模型）。配置里的 `catch-all` 条目用根前缀兜住
+# 所有仓库，靠「最长前缀优先」不会抢走已登记仓库，保证「未登记」最差也有
 # `git diff --check`，不再等于「没有覆盖」。
 #
 # 退出码语义原样透传：0=approve / 2=request_changes / 1,3=未验证（不得声称已评审）。
@@ -8757,7 +9037,7 @@ def _minutes_since(stamp):
 # 下一次不带参数运行时据此自动改 `--since <上一轮 head>` 做增量。
 # ---------------------------------------------------------------------------
 
-LOCAL_REVIEW_DIR_DEFAULT = r"D:\local-review"
+LOCAL_REVIEW_DIR_DEFAULT = os.path.join(os.path.expanduser("~"), "local-review")
 REVIEW_CATCH_ALL = "catch-all"
 REVIEW_EXIT_LABELS = {
     0: "approve",
@@ -8772,8 +9052,13 @@ _REVIEW_MODULE_CACHE = {}
 
 
 def local_review_dir():
-    value = os.environ.get("LOCAL_REVIEW_DIR")
-    return value.strip() if isinstance(value, str) and value.strip() else LOCAL_REVIEW_DIR_DEFAULT
+    """Local review gate dir: `FLEET_REVIEW_DIR` / `LOCAL_REVIEW_DIR` / config / default."""
+    for name in ("FLEET_REVIEW_DIR", "LOCAL_REVIEW_DIR"):
+        value = os.environ.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    configured = _config_path("review", "dir", "")
+    return configured or LOCAL_REVIEW_DIR_DEFAULT
 
 
 def local_review_script():
@@ -10634,7 +10919,7 @@ def _beat_notify_arg(value):
 
 def set_beat_notify_config(mode):
     """Persist the policy in the workspace registry (survives watch restarts)."""
-    path = FLEET_TARGETS_FILE
+    path = workspace_registry_path()
     try:
         with open(path, "r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
@@ -11642,7 +11927,8 @@ def main():
     spawn.add_argument("--request-id", dest="request_id", help=argparse.SUPPRESS)
     spawn.add_argument(
         "--task",
-        help="task id used by the injected report clause (default: derive from alias/title)",
+        help="task id for the injected report clause AND the card: a successful spawn creates/updates "
+             "that card with workerSessionId + status=running (default: derive from alias/title)",
     )
     spawn.add_argument(
         "--no-report-clause",

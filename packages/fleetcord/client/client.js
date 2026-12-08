@@ -1,12 +1,12 @@
-window.__ModuleLoader__.load({ id: "fleetcord", factory: (require) => {
+window.__ModuleLoader__.load({ id: "dsh-fleet", factory: (require) => {
 	var module = { exports: {} }
 	var exports = module.exports
 const React = require('react');
 const h = React.createElement;
-const PLUGIN_NAME = 'fleetcord';
+const PLUGIN_NAME = 'dsh-fleet';
 const PANEL_KEY = 'fleet';
 const ROW_ID = 'fleet';
-const SELECTED_KEY = 'fleetcord:selected';
+const SELECTED_KEY = 'dsh-fleet:selected';
 const inject = ['slots', 'layout', 'sessions'];
 const ctxRef = { current: undefined };
 /**
@@ -14,7 +14,7 @@ const ctxRef = { current: undefined };
  * a plain page refresh then the host serves client bundles from disk (refresh is
  * enough); if it does not, only a DSH restart reloads them.
  */
-const CLIENT_BUILD_TAG = 'b1228';
+const CLIENT_BUILD_TAG = 'b1244';
 const FLEET_CSS = `
 .fleet-root {
   --f-bg: oklch(0.97 0.005 260);
@@ -34,6 +34,7 @@ const FLEET_CSS = `
   display: grid;
   position: relative;
   grid-template-columns: var(--fleet-left-w) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   background: var(--f-bg);
@@ -135,6 +136,19 @@ const FLEET_CSS = `
 .fleet-pinned-more { margin-top: 3px; font-size: 10px; color: var(--f-muted-fg); }
 .fleet-native { flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .fleet-right { box-shadow: inset 1px 0 0 var(--f-border); background: var(--f-bg-tasks); }
+.fleet-right-tabs { display: flex; gap: 4px; flex: none; }
+.fleet-novel { display: flex; flex-direction: column; gap: 8px; padding: 16px 22px 24px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.fleet-novel-nav { display: flex; align-items: center; gap: 8px; }
+.fleet-novel-pos { font-size: 13px; color: var(--f-muted-fg); flex: 1; text-align: center; }
+.fleet-novel-title { font-size: 16px; font-weight: 650; line-height: 1.6; padding: 2px 2px 0; }
+.fleet-novel-body { font-size: 15.5px; line-height: 2.05; letter-spacing: 0.2px; padding: 0 2px; }
+.fleet-novel-body p { margin: 0 0 14px; text-indent: 2em; }
+.fleet-novel-filter { width: 100%; box-sizing: border-box; padding: 8px 10px; font-size: 14px; border-radius: 8px; border: 1px solid var(--f-border); background: var(--f-bg); color: inherit; }
+.fleet-novel > * { flex: 0 0 auto; }
+.fleet-novel-list { display: flex; flex-direction: column; gap: 4px; }\n.fleet-novel-list > * { flex: none; }
+.fleet-novel-item { text-align: left; padding: 8px 10px; font-size: 14px; line-height: 1.5; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fleet-novel-item:hover { background: color-mix(in oklab, var(--f-muted-fg) 12%, transparent); }
+.fleet-novel-item[data-on="true"] { background: color-mix(in oklab, var(--f-accent, #4f7cff) 18%, transparent); font-weight: 650; }
 .fleet-right-head { display: flex; align-items: center; gap: 8px; padding: 0 12px; }
 .fleet-right-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fleet-right-meta { flex: none; padding: 5px 12px; font-size: 10px; color: var(--f-muted-fg); border-bottom: 1px solid var(--f-border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -222,10 +236,15 @@ details.fleet-task-group[open] > summary.fleet-group-head::before { content: "\\
 .fleet-preview-md hr { border: 0; border-top: 1px solid var(--f-border); margin: 12px 0; }
 `;
 function ensureStyle() {
-    if (document.getElementById('fleetcord-style') !== null)
+    // 已注入过就必须**覆盖内容**：面板重开不会重载页面，早退会让新版本的样式永远不生效。
+    const existing = document.getElementById('dsh-fleet-style');
+    if (existing !== null && existing !== undefined) {
+        if (existing.textContent !== FLEET_CSS)
+            existing.textContent = FLEET_CSS;
         return;
+    }
     const style = document.createElement('style');
-    style.id = 'fleetcord-style';
+    style.id = 'dsh-fleet-style';
     style.textContent = FLEET_CSS;
     document.head.appendChild(style);
 }
@@ -450,7 +469,11 @@ function taskGroupOf(task, options = {}) {
     if (RUNNING_STATUSES.includes(task.status))
         return 'running';
     if (task.status === 'passed' || task.status === 'failed') {
-        return isToday(task.updatedAt, options.now) ? 'doneToday' : 'archived';
+        // `isTaskArchived` above already handled explicit archivedAt and the
+        // archive-hours window. A terminal card that is still inside the window is
+        // doneToday even if its updatedAt is yesterday; using isToday() here would
+        // fold a 13h-old card into the collapsed archived group.
+        return 'doneToday';
     }
     return 'decision';
 }
@@ -578,14 +601,6 @@ const NO_INLINE_EXT = /\.(?:pdf|xlsx?|docx?|pptx?|zip|7z|rar|exe|dll|so|dylib|bi
 function isAbsolutePath(value) {
     return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
 }
-/**
- * `//host/path` is a scheme-relative URL, not a local absolute path: the
- * browser supplies the protocol. Treating it as a file makes the preview
- * intercept the click and then reject the path in `fileMediaUrl`.
- */
-function isSchemeRelative(value) {
-    return value.startsWith('//');
-}
 function decodeFileUrl(href) {
     try {
         const url = new URL(href);
@@ -647,26 +662,29 @@ function safeHref(value) {
     // External targets keep their section fragment.
     if (/^(?:https?:|mailto:)/i.test(url))
         return url;
-    // Scheme-relative targets are external as well; keep the fragment and let the
-    // browser resolve the protocol instead of reading them as local paths.
-    if (isSchemeRelative(url))
-        return url;
     // A heading fragment on a local file link still targets the same document.
     const hash = url.indexOf('#');
     if (hash > 0 && looksLikeFilePath(url.slice(0, hash)))
         url = url.slice(0, hash);
-    // A Windows drive path (`D:/x.md`) is absolute, not a scheme; every other
-    // explicit scheme (javascript:, data:, vbscript:, file:, ...) is refused,
-    // even when the value happens to end with a known file extension.
-    if (!isAbsolutePath(url) && /^[a-z][a-z0-9+.-]*:/i.test(url))
+    // Windows drive paths are absolute, not a scheme (`D:/x.md` must survive).
+    if (/^[A-Za-z]:[\\/]/.test(url))
+        return url;
+    const scheme = url.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (scheme) {
+        const proto = scheme[1].toLowerCase();
+        if (proto === 'http' || proto === 'https' || proto === 'mailto')
+            return url;
+        // Explicitly refuse javascript:/data:/vbscript:/file: even when the URL
+        // basename ends in .md or another known file extension.
         return '';
+    }
     if (isAbsolutePath(url) || looksLikeFilePath(url))
         return url;
     return '';
 }
 /** Relative link target resolved against the previewed file's directory. */
 function previewHref(href, baseDir) {
-    if (baseDir === '' || /^[a-z][a-z0-9+.-]*:/i.test(href) || isSchemeRelative(href) || isAbsolutePath(href))
+    if (baseDir === '' || /^[a-z][a-z0-9+.-]*:/i.test(href) || isAbsolutePath(href))
         return href;
     return joinFilePath(baseDir, href);
 }
@@ -922,8 +940,7 @@ function clickSessionId(target) {
 }
 /** Resolve a raw click path against the session cwd; absolute paths need no session. */
 function clickPath(raw, sessionId) {
-    // A scheme-relative target belongs to the browser; never resolve it as a file.
-    if (raw === '' || isSchemeRelative(raw))
+    if (raw === '')
         return '';
     if (isAbsolutePath(raw))
         return absoluteLinkPath(raw, undefined);
@@ -957,8 +974,7 @@ function elementFilePath(element, sessionId, options = {}) {
 }
 function anchorFilePath(anchor, sessionId) {
     const href = (anchor.getAttribute('href') ?? '').trim();
-    if (href === '' || href.startsWith('#') || isSchemeRelative(href)
-        || /^(?:https?|mailto|tel|data|blob|javascript|dsh-app):/i.test(href))
+    if (href === '' || href.startsWith('#') || /^(?:https?|mailto|tel|data|blob|javascript|dsh-app):/i.test(href))
         return '';
     let raw = href.startsWith('file:') ? decodeFileUrl(href) : href;
     if (/%[0-9a-f]{2}/i.test(raw)) {
@@ -977,12 +993,11 @@ function clickFilePath(target) {
         return '';
     const sessionId = clickSessionId(target);
     const anchor = target.closest('a[href]');
-    // A click inside an anchor belongs to that anchor, including when its href is
-    // not a local file target (http(s), mailto, fragment, ...). Never fall through
-    // to the code branch here: an inline-code label such as `docs/a.md` would be
-    // reinterpreted as a local path and steal the navigation from the browser.
-    if (anchor !== null)
-        return anchorFilePath(anchor, sessionId);
+    if (anchor !== null) {
+        const path = anchorFilePath(anchor, sessionId);
+        if (path !== '')
+            return path;
+    }
     const code = target.closest('code');
     if (code !== null && code.parentElement?.closest('pre') === null) {
         if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
@@ -1004,27 +1019,39 @@ function clickFilePath(target) {
     }
     return '';
 }
-/** Host service face; Fleet does not inject it, so read it lazily and optionally. */
-function sidebarRightService(ctx) {
+/**
+ * Read an optional host service without the inject contract.
+ *
+ * Cordis' context proxy throws `cannot get property "<name>" without inject` for
+ * EVERY service the plugin did not declare in `inject`, so a direct read must
+ * always sit inside its own try/catch — a guard placed after the read is no guard
+ * at all. `ctx.get()` is the inject-free lookup and is tried first; the declared
+ * property face stays as a fallback for hosts whose `get` is unavailable. A
+ * service this host does not provide resolves to undefined, never to a throw.
+ */
+function optionalService(ctx, name) {
     if (ctx === undefined)
         return undefined;
-    // Cordis throws when a non-injected service property is read, so try the
-    // inject-free lookup first and contain the direct-property face.
     try {
-        const looked = ctx.get?.('sidebarRight');
+        const looked = ctx.get?.(name);
         if (looked !== null && typeof looked === 'object')
             return looked;
     }
     catch {
-        /* the service is optional; fall through to the property face */
+        /* the service is optional; fall through to the declared-property face */
     }
+    let direct;
     try {
-        const direct = ctx.sidebarRight;
-        return direct !== null && typeof direct === 'object' ? direct : undefined;
+        direct = ctx[name];
     }
     catch {
-        return undefined;
+        direct = undefined;
     }
+    return direct !== null && typeof direct === 'object' ? direct : undefined;
+}
+/** Host service face; Fleet does not inject it, so read it lazily and optionally. */
+function sidebarRightService(ctx) {
+    return optionalService(ctx, 'sidebarRight');
 }
 /**
  * Whether the host right sidebar currently owns a mounted surface for this
@@ -1189,6 +1216,54 @@ function isSessionMissing(id, sessionIds) {
     return !sessionIds.some((candidate) => sessionIdKey(candidate) === key);
 }
 /**
+ * Which session a task card opens.
+ *
+ * A worker binding still wins: when the panel's snapshot lists that session, the
+ * id is taken from the snapshot so `session-<uuid>` / bare `<uuid>` spellings both
+ * reach `sessions.retain` in the form the host knows; an unlisted worker may be a
+ * subagent the list does not carry, so its raw id is passed through for the host
+ * to resolve through `subagentAddress`. Without a worker binding the card falls
+ * back to the reporting session, but only when that session is really in the
+ * snapshot: `sessions.retain()` throws `unknown session` for an id it does not
+ * know, so an unlisted id must never reach `select()`.
+ */
+function planTaskOpen(task, sessions) {
+    const worker = typeof task.workerSessionId === 'string' ? task.workerSessionId : '';
+    const reporter = typeof task.reporterSessionId === 'string' ? task.reporterSessionId : '';
+    const listed = (id) => {
+        if (id === '')
+            return undefined;
+        const hit = sessions.find((session) => sessionIdKey(session.id) === sessionIdKey(id));
+        return hit === undefined ? undefined : hit.id;
+    };
+    // The parent address follows the same rule: the snapshot spelling when known.
+    const reporterId = listed(reporter) ?? (reporter === '' ? undefined : reporter);
+    if (worker !== '') {
+        return { sessionId: listed(worker) ?? worker, parentId: reporterId, via: 'worker' };
+    }
+    const listedReporter = listed(reporter);
+    if (listedReporter === undefined)
+        return undefined;
+    // A reporter is a parent, never its own parent.
+    return { sessionId: listedReporter, parentId: undefined, via: 'reporter' };
+}
+/**
+ * Render a subtree, turning a thrown render into one visible line.
+ *
+ * React unmounts the whole panel when a component throws during render, taking
+ * the composer with it; containing the throw keeps the panel (and the host's
+ * input box) alive no matter what an embedded slot does.
+ */
+function containRender(label, render) {
+    try {
+        return render();
+    }
+    catch (error) {
+        console.error('[dsh-fleet] ' + label + ':', error);
+        return h('div', { className: 'fleet-warn' }, label + '：' + (error instanceof Error ? error.message : String(error)));
+    }
+}
+/**
  * The center pane must be the SAME conversation the briefing goes into. The host
  * does not hand the main panel a current-session id, so we bind it ourselves via
  * `sessions.retain(commanderId)` + `SessionProvider`: visible == injection target
@@ -1271,7 +1346,7 @@ async function openWorkerNative(id, parentId) {
         ctx.sessions.open?.(id);
     }
     catch (error) {
-        console.warn('[fleetcord] native worker open failed:', error);
+        console.warn('[dsh-fleet] native worker open failed:', error);
     }
 }
 /** Open a session natively; optionally re-enter the panel after the switch. */
@@ -1285,7 +1360,9 @@ function focusSession(id, options = {}) {
         }
         catch { /* private mode */ }
     }
-    const workspace = ctx.get?.('uiWorkspace');
+    // `uiWorkspace` is not in `inject` either: read it through the guarded face so a
+    // host composition without that service cannot throw out of this handler.
+    const workspace = optionalService(ctx, 'uiWorkspace');
     try {
         if (workspace?.openSession !== undefined)
             workspace.openSession(id);
@@ -1293,7 +1370,7 @@ function focusSession(id, options = {}) {
             ctx.sessions.open?.(id);
     }
     catch (error) {
-        console.warn('[fleetcord] openSession failed:', error);
+        console.warn('[dsh-fleet] openSession failed:', error);
     }
     if (options.reenter === false)
         return;
@@ -1304,7 +1381,7 @@ function focusSession(id, options = {}) {
             ctx.layout.selectPanel?.(PANEL_KEY);
         }
         catch (error) {
-            console.warn('[fleetcord] selectPanel failed:', error);
+            console.warn('[dsh-fleet] selectPanel failed:', error);
         }
     }, 30);
 }
@@ -1468,8 +1545,8 @@ function TaskList(props) {
             title: task.workerSessionId === ''
                 ? reporter !== undefined
                     ? '未绑定 worker 会话；点击打开汇报人会话'
-                    : task.reporterSessionId
-                        ? '未绑定 worker 会话；点击尝试打开汇报人会话（未列出）'
+                    : task.reporterSessionId !== undefined && task.reporterSessionId !== ''
+                        ? '未绑定 worker 会话；汇报人会话未在列表里，点击不跳转'
                         : '汇报未包含 worker 会话；点击不跳转'
                 : task.workerSessionId,
         }, sessionLabel));
@@ -1656,7 +1733,7 @@ class SlotBoundary extends React.Component {
         this.state = {};
     }
     static getDerivedStateFromError(error) { return { error }; }
-    componentDidCatch(error) { console.error('[fleetcord] conversation factory failed:', error); }
+    componentDidCatch(error) { console.error('[dsh-fleet] conversation factory failed:', error); }
     render() {
         if (this.state.error !== undefined)
             return this.props.fallback;
@@ -1683,10 +1760,10 @@ function pickInitialSelection() {
     catch { /* private mode */ }
     return undefined;
 }
-const COMMANDER_KEY = 'fleetcord:commander';
+const COMMANDER_KEY = 'dsh-fleet:commander';
 /** Pane widths are per-browser view state, not host state. */
-const LEFT_WIDTH_KEY = 'fleetcord:left-width';
-const RIGHT_WIDTH_KEY = 'fleetcord:right-width';
+const LEFT_WIDTH_KEY = 'dsh-fleet:left-width';
+const RIGHT_WIDTH_KEY = 'dsh-fleet:right-width';
 const DEFAULT_LEFT_W = 280;
 const DEFAULT_RIGHT_W = 420;
 const MIN_PANE_W = 180;
@@ -1813,6 +1890,35 @@ function FleetPanel(props) {
     const [pendingItems, setPendingItems] = React.useState([]);
     const [selected, setSelected] = React.useState(pickInitialSelection() ?? props.sessionId);
     const [detailOpen, setDetailOpen] = React.useState(false);
+    // 右栏两个页签：任务详情 / 小说阅读（小说不依赖任何会话选择）
+    const [rightTab, setRightTab] = React.useState((() => {
+        try {
+            return localStorage.getItem('fleet.right.tab') === 'novel' ? 'novel' : 'detail';
+        }
+        catch {
+            return 'detail';
+        }
+    })());
+    const rightOpen = detailOpen || rightTab === 'novel';
+    // 宿主给主面板的高度可能不是定值（外层 flex/auto 高度），height:100% 会失效导致内部无法滚动。
+    // 这里按最近的“有高度”的祖先显式钉住根节点像素高度，并在窗口尺寸变化时重算。
+    const rootRef = React.useRef(null);
+    React.useEffect(() => {
+        const fit = () => {
+            const el = rootRef.current;
+            if (el === null || el === undefined)
+                return;
+            let p = el.parentElement;
+            while (p !== null && p !== undefined && (p.clientHeight || 0) <= 0)
+                p = p.parentElement;
+            const h = p === null || p === undefined ? 0 : p.clientHeight;
+            if (h > 0)
+                el.style.height = String(h) + 'px';
+        };
+        fit();
+        window.addEventListener('resize', fit);
+        return () => window.removeEventListener('resize', fit);
+    }, []);
     const [workerRef, setWorkerRef] = React.useState(undefined);
     const [commanderRef, setCommanderRef] = React.useState(undefined);
     const [commanderBindFailed, setCommanderBindFailed] = React.useState(false);
@@ -2087,7 +2193,9 @@ function FleetPanel(props) {
      */
     const archiveDoneTasks = () => {
         const now = new Date().toISOString();
-        const next = tasks.map((task) => (isTerminalStatus(task.status) && !(typeof task.archivedAt === 'string' && task.archivedAt !== '')
+        const next = tasks.map((task) => (isTerminalStatus(task.status)
+            && typeof task.userConfirmedAt === 'string' && task.userConfirmedAt !== ''
+            && !(typeof task.archivedAt === 'string' && task.archivedAt !== '')
             ? { ...task, archivedAt: now }
             : task));
         persistTasks(next);
@@ -2171,19 +2279,24 @@ function FleetPanel(props) {
         catch { /* private mode */ }
     };
     const closeDetail = () => { setDetailOpen(false); };
+    const persistRightTab = (tab) => {
+        try {
+            localStorage.setItem('fleet.right.tab', tab);
+        }
+        catch { /* private mode */ }
+    };
     const openTask = (task) => {
-        // 优先用显式的 worker 绑定：宿主可能保留侧栏未列出的 subagent 会话，不能
-        // 因为 sessions 里查不到就否定绑定。卡片没有绑定（老汇报缺「会话」字段）
-        // 时退回汇报人会话，让点击至少落到一个真实会话上，而不是静默什么都不做
-        // ——这正是「点了没反应」的来源。
-        const hasWorker = task.workerSessionId !== '';
-        const target = hasWorker ? task.workerSessionId : (task.reporterSessionId ?? '');
-        if (target === '')
+        // worker 绑定优先；没有绑定时回退汇报人会话（老汇报缺「会话」字段，或绑定被
+        // 宿主清洗掉）。回退只在会话快照里确实有该会话时才 select：右栏随后会拿这个
+        // id 去 `sessions.retain`，未知 id 只会抛 "sessions.retain: unknown session"。
+        const plan = planTaskOpen(task, sessions);
+        if (plan === undefined) {
+            console.warn('[dsh-fleet] task card has no openable session:', task.id);
             return;
-        // 打开 worker 时父会话是汇报人；退回汇报人自己时不要再把它自己当父会话。
-        setWorkerParentId(hasWorker ? task.reporterSessionId : undefined);
-        const actual = sessions.find((session) => sessionIdKey(session.id) === sessionIdKey(target));
-        select(actual?.id ?? target);
+        }
+        // worker 绑定用汇报人做父地址；回退到汇报人自己时它就是父，不再自指。
+        setWorkerParentId(plan.parentId);
+        select(plan.sessionId);
     };
     const fallback = h('div', { className: 'fleet-warn' }, '宿主没有提供 conversation.content Factory，无法嵌入原生主对话。\n' +
         '请回到原生会话页继续（点左侧会话卡片或侧边栏）。');
@@ -2237,7 +2350,7 @@ function FleetPanel(props) {
             }
         }
         catch (error) {
-            console.error('[fleetcord] embedding the conversation failed:', error);
+            console.error('[dsh-fleet] embedding the conversation failed:', error);
             center = h('div', { className: 'fleet-warn' }, '嵌入原生对话失败：' + (error instanceof Error ? error.message : String(error)));
         }
     }
@@ -2248,7 +2361,39 @@ function FleetPanel(props) {
     const selectedTitle = selectedSession === undefined
         ? (selected === undefined ? '' : selected.slice(0, 12))
         : (selectedSession.displayTitle !== undefined && selectedSession.displayTitle !== '' ? selectedSession.displayTitle : selectedSession.id.slice(0, 12));
-    const renderDetail = () => {
+    // A task whose reporter is the pinned commander points at the very session the
+    // center column already renders. Embedding `conversation.content` a second time
+    // would mount a second composer for the same session, so the right column shows
+    // the identity instead of stealing the input box.
+    const rightPaneIsCommander = selected !== undefined
+        && effectiveCommander !== undefined
+        && sessionIdKey(selected) === sessionIdKey(effectiveCommander);
+    /**
+     * React only calls a component's own try/catch while BUILDING an element; a
+     * descendant that throws during render unwinds to the nearest error boundary.
+     * The embedded conversation is host code, so the right column needs a real
+     * boundary (same mechanism the center pane already uses) or the whole panel —
+     * composer included — is unmounted.
+     */
+    const detailBoundaryFallback = h('div', { className: 'fleet-warn' }, '该会话的原生视图渲染失败（宿主 slot 抛错），右栏已收起这块内容。\n'
+        + '可以先打开它的原生页继续，面板本身和输入框不受影响。', h('div', { style: { marginTop: 8 } }, h('button', {
+        type: 'button',
+        className: 'fleet-filter',
+        style: { width: 'auto', padding: '4px 10px' },
+        onClick: () => { if (selected !== undefined)
+            focusSession(selected, { reenter: false }); },
+    }, '打开该会话原页')));
+    const detailBody = () => {
+        if (rightPaneIsCommander) {
+            return h('div', { className: 'fleet-empty' }, '该任务指向的会话就是中栏「主对话」本身（同一会话）。右栏不再重复嵌入，'
+                + '否则同一个会话会挂两个输入框，宿主 composer 会被抢掉。\n可以直接在中栏继续对话。', h('div', { style: { marginTop: 8 } }, h('button', {
+                type: 'button',
+                className: 'fleet-filter',
+                style: { width: 'auto', padding: '4px 10px' },
+                onClick: () => { if (selected !== undefined)
+                    focusSession(selected, { reenter: false }); },
+            }, '打开该会话原页')));
+        }
         if (workerBindFailed) {
             return h('div', { className: 'fleet-warn' }, '无法把该 worker 会话内联绑定到右栏（宿主拒绝 retain；Agent Teams 子会话常见）。', h('div', { style: { marginTop: 8 } }, h('button', {
                 type: 'button',
@@ -2278,7 +2423,7 @@ function FleetPanel(props) {
             factory = props.renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false });
         }
         catch (error) {
-            console.error('[fleetcord] worker conversation factory failed:', error);
+            console.error('[dsh-fleet] worker conversation factory failed:', error);
             return h('div', { className: 'fleet-warn' }, '渲染 worker 原生对话失败：' + (error instanceof Error ? error.message : String(error)));
         }
         const inner = h('div', {
@@ -2290,8 +2435,10 @@ function FleetPanel(props) {
                 style: { flex: '1 1 auto', minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' },
             }, factory),
         ]);
-        return h(props.SessionProvider, { session: workerRef }, inner);
+        return h(props.SessionProvider, { session: workerRef }, h(SlotBoundary, { fallback: detailBoundaryFallback }, inner));
     };
+    /** The right column must never throw into the panel root (that unmounts Fleet). */
+    const renderDetail = () => containRender('右栏渲染失败', detailBody);
     const hiddenSet = new Set(hidden.map(sessionIdKey));
     // Removed cards leave the fleet list immediately; tasks still resolve their
     // worker title through the full session snapshot. Compare canonical ids so a
@@ -2311,9 +2458,10 @@ function FleetPanel(props) {
     activeSessions = sessions;
     activeSessionId = selected ?? effectiveCommander;
     return h('div', {
+        ref: rootRef,
         className: 'fleet-root',
         'data-fleet-panel': 'root',
-        'data-detail': detailOpen ? 'open' : 'closed',
+        'data-detail': rightOpen ? 'open' : 'closed',
         style: {
             '--fleet-left-w': String(Math.round(leftWidth)) + 'px',
             '--fleet-right-w': String(Math.round(rightWidth)) + 'px',
@@ -2321,23 +2469,15 @@ function FleetPanel(props) {
     }, [
         resizeHandle('left'),
         h('aside', { key: 'left', className: 'fleet-col fleet-left' }, [
-            pendingItems.length > 0
-                ? h('div', { key: 'pinned', className: 'fleet-pinned', role: 'status' }, [
-                    h('div', { key: 'h', className: 'fleet-pinned-head' }, '⚠ 待办提醒 · ' + String(pendingItems.length) + ' 项未送达/未汇报'),
-                    ...pendingItems.slice(0, 3).map((item) => h('div', {
-                        key: item.key,
-                        className: 'fleet-pinned-item',
-                        title: pendingLabel(item),
-                    }, pendingLabel(item))),
-                    pendingItems.length > 3
-                        ? h('div', { key: 'more', className: 'fleet-pinned-more' }, '还有 ' + String(pendingItems.length - 3) + ' 项，见 GET /fleet/api/pending')
-                        : null,
-                ])
-                : null,
             h('div', { key: 'head', className: 'fleet-head' }, [
                 h('h2', { key: 'h' }, 'Fleet · 指挥台'),
                 h('span', { key: 'v', className: 'f-count', title: '客户端构建标记：刷新后数字变了说明刷新即可加载新客户端' }, CLIENT_BUILD_TAG),
                 h('span', { key: 'n', className: 'f-count' }, String(view === 'tasks' ? allVisible : visibleSessions.length)),
+                h('button', {
+                    key: 'novel', type: 'button', className: 'fleet-filter',
+                    title: '打开小说阅读（右侧栏）',
+                    onClick: () => { setRightTab('novel'); persistRightTab('novel'); setDetailOpen(true); },
+                }, '📖'),
                 h('span', { key: 's', className: 'f-spacer' }),
                 h('span', { key: 'r', className: 'f-count', title: '运行中 / 待确认' }, running + ' 跑 · ' + pending + ' 等'),
             ]),
@@ -2437,19 +2577,221 @@ function FleetPanel(props) {
             ]),
             h('div', { key: 'native', className: 'fleet-native' }, h(SlotBoundary, { fallback }, center)),
         ]),
-        detailOpen ? resizeHandle('right') : null,
-        detailOpen
+        rightOpen ? resizeHandle('right') : null,
+        rightOpen
             ? h('aside', { key: 'right', className: 'fleet-col fleet-right' }, [
                 h('div', { key: 'head', className: 'fleet-right-head' }, [
-                    h('span', { key: 'dot', className: 'fleet-dot', 'data-state': selectedState }),
-                    h('span', { key: 'title', className: 'fleet-right-title', title: selected ?? '' }, selectedTitle),
+                    h('div', { key: 'tabs', className: 'fleet-right-tabs' }, [
+                        h('button', {
+                            key: 'd', type: 'button', className: 'fleet-filter',
+                            'data-on': rightTab === 'detail' ? 'true' : 'false',
+                            onClick: () => { setRightTab('detail'); persistRightTab('detail'); setDetailOpen(true); },
+                        }, '详情'),
+                        h('button', {
+                            key: 'n', type: 'button', className: 'fleet-filter',
+                            'data-on': rightTab === 'novel' ? 'true' : 'false',
+                            onClick: () => { setRightTab('novel'); persistRightTab('novel'); setDetailOpen(true); },
+                        }, '小说'),
+                    ]),
+                    rightTab === 'detail'
+                        ? h('span', { key: 'dot', className: 'fleet-dot', 'data-state': selectedState })
+                        : null,
+                    rightTab === 'detail'
+                        ? h('span', { key: 'title', className: 'fleet-right-title', title: selected ?? '' }, selectedTitle)
+                        : h('span', { key: 'title', className: 'fleet-right-title' }, '小说阅读'),
                     h('button', { key: 'close', type: 'button', className: 'fleet-close', title: '收起', onClick: closeDetail }, '\u00D7'),
                 ]),
-                h('div', { key: 'meta', className: 'fleet-right-meta', title: selectedSession?.cwd ?? '' }, (selectedSession?.cwd ?? '') + (selected === undefined ? '' : ' · ' + selected)),
-                h('div', { key: 'body', className: 'fleet-right-body' }, renderDetail()),
+                rightTab === 'detail'
+                    ? h('div', { key: 'meta', className: 'fleet-right-meta', title: selectedSession?.cwd ?? '' }, (selectedSession?.cwd ?? '') + (selected === undefined ? '' : ' · ' + selected))
+                    : null,
+                h('div', { key: 'body', className: 'fleet-right-body' }, rightTab === 'novel' ? h(NovelPane) : renderDetail()),
             ])
             : null,
         preview !== null ? h(PreviewDrawer, { key: 'preview', preview, onClose: () => { closeFleetPreview(); setPreview(null); } }) : null,
+    ]);
+}
+/** 右侧栏小说阅读：从宿主 /novel-reader/data 拉取 .nvl（记录用 \u0001 分隔，首行为章节名）。 */
+function NovelPane() {
+    const PAGE_CHARS = 900;
+    const [book, setBook] = React.useState({ loading: true, error: '', chapters: [] });
+    const [mode, setMode] = React.useState('body');
+    const [filter, setFilter] = React.useState('');
+    const [tocPage, setTocPage] = React.useState(0);
+    const [bodyPage, setBodyPage] = React.useState(0);
+    const [idx, setIdx] = React.useState(() => {
+        try {
+            const v = Number(localStorage.getItem('fleet.novel.idx') || '0');
+            return Number.isFinite(v) ? v : 0;
+        }
+        catch {
+            return 0;
+        }
+    });
+    React.useEffect(() => {
+        let cancelled = false;
+        fetch('/novel-reader/data')
+            .then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + String(r.status)))))
+            .then((text) => {
+            if (cancelled)
+                return;
+            const chapters = text.split('\u0001').filter((rec) => rec.trim() !== '').map((rec) => {
+                const clean = rec.replace(/^\n+/, '');
+                const nl = clean.indexOf('\n');
+                const rawTitle = (nl < 0 ? clean : clean.slice(0, nl)).trim();
+                const t = rawTitle.replace(/^\s*\d+\s*[\t ]+/, '').trim() || rawTitle;
+                const body = nl < 0 ? '' : clean.slice(nl + 1).replace(/\n+$/, '');
+                return { t, p: body.split('\n').filter((x) => x.trim() !== '') };
+            });
+            setBook({ loading: false, error: '', chapters });
+        })
+            .catch((e) => { if (!cancelled)
+            setBook({ loading: false, error: String((e && e.message) || e), chapters: [] }); });
+        return () => { cancelled = true; };
+    }, []);
+    const total = book.chapters.length;
+    const cur = total > 0 ? Math.min(Math.max(idx, 0), total - 1) : 0;
+    const chapter = total > 0 ? book.chapters[cur] : { t: '', p: [] };
+    // 正文按字数切屏：不依赖滚动，长章节也能一屏屏读
+    const screens = [];
+    {
+        let buf = [];
+        let size = 0;
+        for (const para of chapter.p) {
+            if (size > 0 && size + para.length > PAGE_CHARS) {
+                screens.push(buf);
+                buf = [];
+                size = 0;
+            }
+            buf.push(para);
+            size += para.length;
+        }
+        if (buf.length > 0)
+            screens.push(buf);
+    }
+    const screensTotal = Math.max(1, screens.length);
+    const screen = Math.min(bodyPage, screensTotal - 1);
+    const goChapter = (next) => {
+        const clamped = Math.min(Math.max(next, 0), Math.max(total - 1, 0));
+        setIdx(clamped);
+        setBodyPage(0);
+        try {
+            localStorage.setItem('fleet.novel.idx', String(clamped));
+        }
+        catch { /* private mode */ }
+    };
+    // 页内翻页：到本章边界就停住（不自动跨章），跨章只能点「上章 / 下章」
+    const step = (dir) => {
+        const next = screen + dir;
+        if (next < 0 || next >= screensTotal)
+            return;
+        setBodyPage(next);
+    };
+    // 滚轮节流：触控板一次滑动会连发几十个 wheel 事件，必须合并成一次翻页
+    // 滚轮：一次滑动 = 一次翻页。翻页后进入冷却期，冷却期内的所有 wheel 一律丢弃，
+    // 否则触控板一次滑动（几十个事件）会连翻几十页。
+    const wheelRef = React.useRef({ blockedUntil: 0, acc: 0 });
+    const onWheel = (e) => {
+        const dy = Number(e?.deltaY || 0);
+        if (dy === 0)
+            return;
+        e.preventDefault?.();
+        const w = wheelRef.current;
+        const now = Date.now();
+        if (now < w.blockedUntil)
+            return;
+        w.acc += dy;
+        if (Math.abs(w.acc) < 120)
+            return;
+        const dir = w.acc > 0 ? 1 : -1;
+        w.acc = 0;
+        w.blockedUntil = now + 650;
+        step(dir);
+    };
+    React.useEffect(() => {
+        const onKey = (e) => {
+            if (mode !== 'body')
+                return;
+            const tag = String((e?.target && e.target.tagName) || '').toLowerCase();
+            if (tag === 'input' || tag === 'textarea')
+                return;
+            const key = String(e?.key || '');
+            if (key === 'ArrowLeft' || key === 'PageUp') {
+                step(-1);
+                e.preventDefault?.();
+            }
+            else if (key === 'ArrowRight' || key === 'PageDown') {
+                step(1);
+                e.preventDefault?.();
+            }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [mode, cur, screen, screensTotal, total]);
+    if (book.loading)
+        return h('div', { className: 'fleet-warn' }, '正在读取小说…');
+    if (book.error !== '')
+        return h('div', { className: 'fleet-warn' }, '读取失败：' + book.error);
+    if (total === 0)
+        return h('div', { className: 'fleet-warn' }, '没有可显示的章节');
+    const keyword = filter.trim().toLowerCase();
+    const listed = book.chapters.map((c, i) => ({ i, t: c.t }))
+        .filter((x) => keyword === '' || x.t.toLowerCase().indexOf(keyword) >= 0);
+    const head = h('div', { key: 'nav', className: 'fleet-novel-nav' }, [
+        h('button', {
+            key: 'toc', type: 'button', className: 'fleet-filter',
+            'data-on': mode === 'toc' ? 'true' : 'false',
+            onClick: () => setMode(mode === 'toc' ? 'body' : 'toc'),
+        }, '目录'),
+        mode === 'body'
+            ? h('button', { key: 'prev', type: 'button', className: 'fleet-filter', title: '上一页 / 上一章（←）', onClick: () => step(-1) }, '‹ 上页')
+            : null,
+        h('span', { key: 'pos', className: 'fleet-novel-pos' }, mode === 'toc'
+            ? String(cur + 1) + '/' + String(total)
+            : String(cur + 1) + '/' + String(total) + ' · ' + String(screen + 1) + '/' + String(screensTotal)),
+        mode === 'body'
+            ? h('button', { key: 'next', type: 'button', className: 'fleet-filter', title: '下一页（→）', onClick: () => step(1) }, '下页 ›')
+            : null,
+        mode === 'body'
+            ? h('button', { key: 'prevch', type: 'button', className: 'fleet-filter', title: '上一章', onClick: () => goChapter(cur - 1) }, '上章')
+            : null,
+        mode === 'body'
+            ? h('button', { key: 'nextch', type: 'button', className: 'fleet-filter', title: '下一章', onClick: () => goChapter(cur + 1) }, '下章')
+            : null,
+    ]);
+    if (mode === 'toc') {
+        const PAGE = 80;
+        const pages = Math.max(1, Math.ceil(listed.length / PAGE));
+        const page = Math.min(tocPage, pages - 1);
+        const slice = listed.slice(page * PAGE, page * PAGE + PAGE);
+        return h('div', { className: 'fleet-novel' }, [
+            head,
+            h('input', {
+                key: 'filter', className: 'fleet-novel-filter', type: 'search',
+                placeholder: '筛选章节（如 破庙 / 第12章）', value: filter,
+                onInput: (e) => { setFilter(String(e?.target?.value ?? '')); setTocPage(0); },
+            }),
+            h('div', { key: 'pager', className: 'fleet-novel-nav' }, [
+                h('button', { key: 'pp', type: 'button', className: 'fleet-filter', onClick: () => setTocPage(Math.max(0, page - 1)) }, '‹ 页'),
+                h('span', { key: 'pi', className: 'fleet-novel-pos' }, '第 ' + String(page + 1) + '/' + String(pages) + ' 页 · 共 ' + String(listed.length) + ' 章'),
+                h('button', { key: 'pn', type: 'button', className: 'fleet-filter', onClick: () => setTocPage(Math.min(pages - 1, page + 1)) }, '页 ›'),
+            ]),
+            h('div', { key: 'list', className: 'fleet-novel-list' }, slice.length === 0
+                ? [h('div', { key: 'empty', className: 'fleet-warn' }, '没有匹配的章节')]
+                : slice.map((x) => h('button', {
+                    key: 'c' + String(x.i), type: 'button', className: 'fleet-novel-item',
+                    'data-on': x.i === cur ? 'true' : 'false',
+                    title: x.t,
+                    onClick: () => { goChapter(x.i); setMode('body'); },
+                }, String(x.i + 1) + '. ' + x.t))),
+        ]);
+    }
+    return h('div', { className: 'fleet-novel' }, [
+        head,
+        h('div', { key: 't', className: 'fleet-novel-title' }, chapter.t),
+        h('div', {
+            key: 'c', className: 'fleet-novel-body',
+            onWheel: onWheel,
+        }, (screens[screen] || []).map((line, i) => h('p', { key: i }, line))),
     ]);
 }
 function apply(ctx) {
@@ -2459,7 +2801,7 @@ function apply(ctx) {
     // active (see the fallback notes above), so calling it would only throw.
     // On a layout that does mount a surface for the clicked session the click is
     // left to the host untouched (native preview, no behavior change).
-    ctx.effect(() => installFileLinkFallback(() => sidebarRightService(ctxRef.current)), 'fleetcord: file-link fallback');
+    ctx.effect(() => installFileLinkFallback(() => sidebarRightService(ctxRef.current)), 'dsh-fleet: file-link fallback');
     try {
         ctx.slots.inject('main', () => ctx.slots.register({
             name: 'main',
@@ -2479,7 +2821,7 @@ function apply(ctx) {
         }, '\u2691')));
     }
     catch (error) {
-        console.error('[fleetcord] registration failed:', error);
+        console.error('[dsh-fleet] registration failed:', error);
     }
 }
 exports.name = PLUGIN_NAME;
@@ -2514,6 +2856,10 @@ exports.__internals = {
     objectItems,
     DEFAULT_ARCHIVE_HOURS,
     sessionIdKey,
+    planTaskOpen,
+    optionalService,
+    containRender,
+    SlotBoundary,
     openFleetPreview,
     closeFleetPreview,
     hasSidebarSurface,
@@ -2528,6 +2874,7 @@ exports.__internals = {
     fileDirname,
     renderMarkdown,
     inlineMarkdown,
+    safeHref,
 };
 	return module.exports
 }

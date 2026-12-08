@@ -24,7 +24,7 @@ test('PATH tsc fallback keeps spaced paths intact', (t) => {
 
   const sandbox = join(tmpdir(), 'fleet path regression ' + Math.random().toString(36).slice(2, 8))
   const copyRepo = join(sandbox, 'repo space')
-  const copyPackage = join(copyRepo, 'packages', 'fleetcord')
+  const copyPackage = join(copyRepo, 'packages', 'dsh-fleet')
   const shimDir = join(sandbox, 'path bin')
   t.after(() => { try { rmSync(sandbox, { recursive: true, force: true }) } catch { /* windows file lock */ } })
 

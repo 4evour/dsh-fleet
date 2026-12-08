@@ -205,6 +205,9 @@ jobs:
                       # roots is expected content, not a leak.
                       # A raw-string literal is a regex pattern, not a path:
                       # `re`-style patterns legitimately contain ":\\n" and friends.
+                      # A `re.*` call argument is a regex, not a path.
+                      if label == "internal path" and ("re.compile(" in text or "re.match(" in text or "re.search(" in text):
+                          continue
                       if label == "internal path" and text.lstrip().startswith('r"'):
                           continue
                       if label == "internal path":

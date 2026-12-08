@@ -1,11 +1,11 @@
 /**
- * fleetcord — HOST half (Node side).
+ * dsh-fleet — HOST half (Node side).
  *
  * Owns the command center's small persistent state (tasks / commander session /
  * briefing records) and exposes it through fenced JSON routes. The browser half
  * reads and writes it.
  *
- * State file: $DSH_HOME/fleetcord/state.json (falls back to ~/.dsh/...).
+ * State file: $DSH_HOME/dsh-fleet/state.json (falls back to ~/.dsh/...).
  * Written atomically (tmp + rename) and never contains credentials.
  *
  * Route prefix is plugin-owned `/fleet/api/*`; the host's own `/api/*` is
@@ -204,7 +204,7 @@ function dshHome() {
     return process.env.DSH_HOME || join(homedir(), '.dsh');
 }
 function stateFile() {
-    return join(dshHome(), 'fleetcord', 'state.json');
+    return join(dshHome(), 'dsh-fleet', 'state.json');
 }
 /** `session-<uuid>` and a bare `<uuid>` name the same Session (same rule as the client). */
 function bareSessionId(id) {
@@ -413,8 +413,6 @@ function withStateLock(work) {
  * state that never had the field stays readable (absent = not archived).
  */
 export const DEFAULT_ARCHIVE_HOURS = 24;
-/** How often the host sweeps stale terminal cards; the sweep itself is idempotent. */
-const AUTO_ARCHIVE_POLL_MS = 5 * 60_000;
 /** `FLEET_ARCHIVE_HOURS` (>= 0, default 24); invalid input falls back, never crashes. */
 export function archiveHoursFromEnv(env = process.env) {
     const raw = env.FLEET_ARCHIVE_HOURS;
@@ -431,62 +429,6 @@ export function isTerminalTask(task) {
 export function taskArchivedAt(task) {
     return typeof task.archivedAt === 'string' && task.archivedAt !== '' ? task.archivedAt : undefined;
 }
-/**
- * Mark every terminal card whose last touch is older than `hours`.
- * Mutates the cards and returns how many were newly archived. Pure (no I/O) so
- * the timer, the CLI and the unit tests share one rule; a card that already has
- * `archivedAt` is left alone, which makes a second pass archive nothing.
- */
-export function archiveTerminalTasks(state, hours, now = Date.now(), archivedIds) {
-    const cutoff = now - Math.max(0, hours) * 3600_000;
-    const archivedAt = new Date(now).toISOString();
-    let changed = 0;
-    for (const task of state.tasks) {
-        if (!isTerminalTask(task))
-            continue;
-        if (taskArchivedAt(task) !== undefined)
-            continue;
-        const updated = Date.parse(typeof task.updatedAt === 'string' ? task.updatedAt : '');
-        if (Number.isNaN(updated) || updated >= cutoff)
-            continue;
-        task.archivedAt = archivedAt;
-        changed += 1;
-        if (archivedIds !== undefined)
-            archivedIds.push(task.id);
-    }
-    return changed;
-}
-/** Append-only audit trail for the sweep (`archivedAt` is the durable mark). */
-export function archiveLogPath() {
-    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord');
-    return join(dir, 'archive-log.jsonl');
-}
-/** One timer tick: archive stale terminal cards, persist atomically, log the count. */
-export async function autoArchiveOnce(hours = archiveHoursFromEnv(), now = Date.now()) {
-    return withStateLock(() => {
-        const state = readState();
-        const archivedIds = [];
-        const count = archiveTerminalTasks(state, hours, now, archivedIds);
-        if (count === 0)
-            return 0;
-        state.updatedAt = new Date(now).toISOString();
-        writeState(state);
-        try {
-            // One line per sweep that actually changed something; the ids make the
-            // host-side archive auditable without re-reading state.json.
-            mkdirSync(dirname(archiveLogPath()), { recursive: true });
-            appendFileSync(archiveLogPath(), JSON.stringify({
-                at: new Date(now).toISOString(),
-                hours,
-                count,
-                taskIds: archivedIds,
-            }) + '\n', 'utf8');
-        }
-        catch { /* the durable archivedAt marks already landed in state.json */ }
-        console.log('[fleetcord] auto-archived ' + String(count) + ' terminal task(s) older than ' + String(hours) + 'h');
-        return count;
-    });
-}
 /** Recoverable failures retry on this cadence, not on every 1.5s poll tick. */
 const RELAY_RETRY_INTERVAL_MS = 10_000;
 /** Attempts before a line is dead-lettered (10s * 180 = 30 min). */
@@ -494,7 +436,7 @@ const MAX_RELAY_RETRIES = 180;
 /** Wall-clock budget from the first attempt before a line is dead-lettered. */
 const RELAY_RETRY_DEADLINE_MS = 30 * 60 * 1000;
 export function relayQueuePaths() {
-    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord');
+    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet');
     return { queue: join(dir, 'relay-queue.jsonl'), log: join(dir, 'relay-log.jsonl') };
 }
 function relaySibling(queue, name) {
@@ -908,7 +850,7 @@ const MAX_SPAWN_ID = 128;
 const SPAWN_POLL_MS = 800;
 const DEFAULT_SPAWN_STEP_TIMEOUT_MS = 120_000;
 export function spawnQueuePaths() {
-    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord');
+    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet');
     return { queue: join(dir, 'spawn-queue.jsonl'), result: join(dir, 'spawn-result.jsonl') };
 }
 class SpawnError extends Error {
@@ -1292,7 +1234,7 @@ async function processSpawnRequest(controller, request, timeoutMs, expired, reco
                     code: error instanceof SpawnError ? error.code : hostErrorCode(error) ?? 'spawn/rename-failed',
                     message: spawnErrorText(error),
                 };
-                console.error('[fleetcord] spawn ' + request.id + ' rename failed (' + renameError.code + '): ' + renameError.message);
+                console.error('[dsh-fleet] spawn ' + request.id + ' rename failed (' + renameError.code + '): ' + renameError.message);
             }
         }
         step = 'prompt';
@@ -1392,7 +1334,7 @@ export function completionNoticeText(sessionId, reason) {
     return '【Fleet 完成唤醒】' + sessionId + ' ' + what + '；请查看汇报并验收。';
 }
 export function notifyLedgerPaths() {
-    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord');
+    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet');
     return {
         queue: join(dir, 'relay-queue.jsonl'),
         dead: join(dir, 'relay-dead.jsonl'),
@@ -1441,14 +1383,14 @@ function isRecord(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 export function pendingSummaryFile() {
-    return join(dshHome(), 'fleetcord', PENDING_SUMMARY_FILE);
+    return join(dshHome(), 'dsh-fleet', PENDING_SUMMARY_FILE);
 }
 /** Reminder/block ledgers written by tools/fleetd.py; the relay resolves stale keys here. */
 function reminderLedgerFile() {
-    return join(dshHome(), 'fleetcord', 'reminder-alerts.jsonl');
+    return join(dshHome(), 'dsh-fleet', 'reminder-alerts.jsonl');
 }
 function blockLedgerFile() {
-    return join(dshHome(), 'fleetcord', 'blocked-notify.jsonl');
+    return join(dshHome(), 'dsh-fleet', 'blocked-notify.jsonl');
 }
 /**
  * R5 delivery revalidation: the card may have been accepted/archived after the
@@ -1501,7 +1443,7 @@ function resolveNoticeLedger(ledger, key, taskId, round, reason) {
         });
     }
     catch (error) {
-        console.error('[fleetcord] notice ledger resolve failed:', error);
+        console.error('[dsh-fleet] notice ledger resolve failed:', error);
     }
 }
 /** Fold the append-only file into the currently-open items (last line wins). */
@@ -1558,7 +1500,7 @@ function appendPendingSummary(entry) {
         appendNotifyEntry(pendingSummaryFile(), { ...entry, at: entry.at ?? new Date().toISOString() });
     }
     catch (error) {
-        console.error('[fleetcord] pending summary append failed:', error);
+        console.error('[dsh-fleet] pending summary append failed:', error);
     }
 }
 /** Append only when this exact open item is not already recorded (retry spam guard). */
@@ -1700,7 +1642,7 @@ export function notifyTurnEnd(task, commanderSessionId, paths = notifyLedgerPath
     }, attempts);
 }
 export function turnEndDiagnosticPaths() {
-    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord');
+    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet');
     return { log: join(dir, 'turn-end.log'), stats: join(dir, 'turn-end-stats.json') };
 }
 export function turnEndDelivery(decision) {
@@ -1803,7 +1745,7 @@ export function markTurnEndHook(hook, paths = turnEndDiagnosticPaths()) {
         writeTurnEndStats(stats, paths);
     }
     catch (error) {
-        console.error('[fleetcord] turn-end diagnostics unavailable:', error);
+        console.error('[dsh-fleet] turn-end diagnostics unavailable:', error);
     }
 }
 /**
@@ -1823,14 +1765,14 @@ export function recordTurnEnd(decision, paths = turnEndDiagnosticPaths()) {
         appendFileSync(paths.log, JSON.stringify(enriched) + '\n', 'utf8');
     }
     catch (error) {
-        console.error('[fleetcord] turn-end log append failed:', error);
+        console.error('[dsh-fleet] turn-end log append failed:', error);
     }
     recordPendingForTurnEnd(enriched);
     try {
         writeTurnEndStats(stats, paths);
     }
     catch (error) {
-        console.error('[fleetcord] turn-end stats write failed:', error);
+        console.error('[dsh-fleet] turn-end stats write failed:', error);
     }
     return stats;
 }
@@ -2024,7 +1966,7 @@ async function drainSpawnQueueOnce(controller, paths, options) {
                 message: spawnError.message,
                 sessionId: spawnError.sessionId,
             }));
-            console.error('[fleetcord] spawn ' + request.id + ' failed (' + spawnError.code + '): ' + spawnError.message);
+            console.error('[dsh-fleet] spawn ' + request.id + ' failed (' + spawnError.code + '): ' + spawnError.message);
         }
     }
     try {
@@ -2111,7 +2053,7 @@ function fenced(ctx, handler) {
                 return;
             }
             // Never echo parser/runtime internals to the browser; keep them in the log.
-            console.error('[fleetcord] route failed:', error);
+            console.error('[dsh-fleet] route failed:', error);
             sendJson(response, 500, { ok: false, error: 'internal error' });
         }
     };
@@ -2224,27 +2166,7 @@ export function apply(ctx) {
             }),
         });
         return () => { disposeHealth(); disposeState(); disposeTurnEnd(); disposePending(); };
-    }, 'fleetcord: /fleet/api/*');
-    // Auto archive: terminal cards older than FLEET_ARCHIVE_HOURS (default 24h)
-    // get a durable `archivedAt` and leave the default sidebar list. Archiving
-    // never deletes data — the card stays in state.json and the UI can show it
-    // again — and the sweep is idempotent, so the first tick after a restart
-    // clears whatever accumulated while DSH was closed.
-    ctx.effect(() => {
-        const tick = () => {
-            // Read FLEET_ARCHIVE_HOURS per tick: an operator can adjust the window
-            // without reloading the plugin, and the client learns it from the route.
-            void autoArchiveOnce().catch((error) => {
-                console.error('[fleetcord] auto archive failed:', error);
-            });
-        };
-        // Let the host finish mounting before the first state read-modify-write:
-        // the sweep is not needed for visibility (the client applies the same age
-        // rule), so a startup delay costs nothing and avoids racing other writers.
-        const first = setTimeout(tick, 1000);
-        const timer = setInterval(tick, AUTO_ARCHIVE_POLL_MS);
-        return () => { clearTimeout(first); clearInterval(timer); };
-    }, 'fleetcord: auto archive');
+    }, 'dsh-fleet: /fleet/api/*');
     // Completion wake (path ③): the session feed is the hook. When a bound
     // worker's turn ends, queue ONE notice for the commander; the relay drain
     // below wakes that session on its next turn. A report that already claimed
@@ -2268,7 +2190,7 @@ export function apply(ctx) {
                 retryPendingWakes(paths);
             }
             catch (error) {
-                console.error('[fleetcord] wake retry failed:', error);
+                console.error('[dsh-fleet] wake retry failed:', error);
             }
         };
         retry();
@@ -2285,7 +2207,7 @@ export function apply(ctx) {
             catch (error) {
                 // A failed wake must never break the host's event delivery, but it must
                 // still be visible: log it and count it as a skipped observation.
-                console.error('[fleetcord] completion wake failed:', error);
+                console.error('[dsh-fleet] completion wake failed:', error);
                 recordTurnEnd({
                     at: new Date().toISOString(),
                     sessionId,
@@ -2303,7 +2225,7 @@ export function apply(ctx) {
             }
             catch { /* already disposed */ }
         };
-    }, 'fleetcord: completion wake');
+    }, 'dsh-fleet: completion wake');
     // Report parsing lives in the fleet sidecar (`tools/fleetd.py parse-reports`):
     // it scans the durable session logs and upserts state.tasks, so rule changes
     // need a sidecar restart, not a DSH restart. The host keeps only the stable
@@ -2461,7 +2383,7 @@ export function apply(ctx) {
                 }),
             });
             return () => { dispose(); disposeRelay(); };
-        }, 'fleetcord: /fleet/api/briefing');
+        }, 'dsh-fleet: /fleet/api/briefing');
         // File-drop bridge: works without the browser cookie, so the commander (or a
         // script on this machine) can wake any live session. Drains once on startup.
         scoped.effect(() => {
@@ -2474,7 +2396,7 @@ export function apply(ctx) {
                 // them so a reload does not leak live agents.
                 void disposeResumedRelayAgents();
             };
-        }, 'fleetcord: relay queue');
+        }, 'dsh-fleet: relay queue');
     });
     // New-Session bridge (B′): the only path from the local CLI to a fresh Session.
     // `sessionController` is optional in a composition; without it the queue is
@@ -2483,12 +2405,12 @@ export function apply(ctx) {
         scoped.effect(() => {
             const tick = () => {
                 void drainSpawnQueue(scoped.sessionController).catch((error) => {
-                    console.error('[fleetcord] spawn queue drain failed:', error);
+                    console.error('[dsh-fleet] spawn queue drain failed:', error);
                 });
             };
             tick();
             const timer = setInterval(tick, SPAWN_POLL_MS);
             return () => { clearInterval(timer); };
-        }, 'fleetcord: spawn queue');
+        }, 'dsh-fleet: spawn queue');
     });
 }

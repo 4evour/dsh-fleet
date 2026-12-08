@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * fleetcord build.
+ * dsh-fleet build.
  *
  *  1. Generate src/briefing.generated.ts from docs/briefing-commander.md, so the
  *     injected commander briefing has exactly ONE source of truth (the doc).
@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const checkOnly = process.argv.includes('--check')
 const syncMode = process.argv.includes('--sync')
-const PLUGIN_ID = 'fleetcord'
+const PLUGIN_ID = 'dsh-fleet'
 
 const CLIENT_BANNER = 'window.__ModuleLoader__.load({ id: "' + PLUGIN_ID + '", factory: (require) => {\n'
 const CLIENT_TRAILER = '\n\treturn module.exports\n}\n})\n'
@@ -153,7 +153,7 @@ if (checkOnly) {
     console.error('[check] lib/briefing.generated.js does not match the doc (stale artifact)')
     failed = true
   }
-  const work = mkdtempSync(join(tmpdir(), 'fleetcord-check-'))
+  const work = mkdtempSync(join(tmpdir(), 'dsh-fleet-check-'))
   try {
     const built = buildInto(work, join(work, 'build'), join(work, 'lib'))
     for (const [label, file, expected] of [

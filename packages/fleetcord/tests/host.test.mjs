@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { apply, archiveHoursFromEnv, archiveTerminalTasks, autoArchiveOnce, BRIEFING_VERSION, assistantMessageText, CLAIMED_NOTIFY_STATES, completionNoticeText, decideTurnEnd, DEFAULT_ARCHIVE_HOURS, drainRelayQueue, drainSpawnQueue, MAX_WAKE_ATTEMPTS, notifyKeyClaimed, parseFleetReports, readPendingSummary, readTurnEndStats, retryPendingWakes, turnEndDelivery, turnEndDiagnosticPaths, upsertFleetReports, waitForSessionCompletion } from '../lib/index.js'
+import { apply, archiveHoursFromEnv, BRIEFING_VERSION, assistantMessageText, CLAIMED_NOTIFY_STATES, completionNoticeText, decideTurnEnd, DEFAULT_ARCHIVE_HOURS, drainRelayQueue, drainSpawnQueue, MAX_WAKE_ATTEMPTS, notifyKeyClaimed, parseFleetReports, readPendingSummary, readTurnEndStats, retryPendingWakes, turnEndDelivery, turnEndDiagnosticPaths, upsertFleetReports, waitForSessionCompletion } from '../lib/index.js'
 
 /** Minimal fake of the host's route registration + effect disposal. */
 function createHarness(options = {}) {
@@ -93,7 +93,7 @@ async function callRoute(route, options = {}) {
 }
 
 async function withHome(t, run) {
-  const home = mkdtempSync(join(tmpdir(), 'fleetcord-test-'))
+  const home = mkdtempSync(join(tmpdir(), 'dsh-fleet-test-'))
   process.env.DSH_HOME = home
   t.after(() => { rmSync(home, { recursive: true, force: true }) })
   const harness = createHarness()
@@ -102,7 +102,7 @@ async function withHome(t, run) {
 }
 
 async function withAgents(t, agents, run) {
-  const home = mkdtempSync(join(tmpdir(), 'fleetcord-test-'))
+  const home = mkdtempSync(join(tmpdir(), 'dsh-fleet-test-'))
   process.env.DSH_HOME = home
   t.after(() => { rmSync(home, { recursive: true, force: true }) })
   const harness = createHarness({ agents })
@@ -111,7 +111,7 @@ async function withAgents(t, agents, run) {
 }
 
 test('fence rejects a request before any handler runs', async (t) => {
-  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'fleetcord-test-'))
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-fleet-test-'))
   t.after(() => { rmSync(process.env.DSH_HOME, { recursive: true, force: true }) })
   const harness = createHarness({ rejected: 401 })
   t.after(() => { harness.dispose() })
@@ -144,7 +144,7 @@ test('state POST merges the commander pointer and persists it', async (t) => {
     assert.equal(post.json.state.commanderSessionId, 'session-a')
     const get = await callRoute(harness.route('/fleet/api/state'))
     assert.equal(get.json.state.commanderSessionId, 'session-a')
-    const onDisk = JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+    const onDisk = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
     assert.equal(onDisk.commanderSessionId, 'session-a')
   })
 })
@@ -495,7 +495,7 @@ test('briefing injects the doc text once and records the version', async (t) => 
     assert.equal(second.json.alreadyInjected, true)
     assert.equal(calls.length, 1, 'a recorded session must not be injected twice')
 
-    const onDisk = JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+    const onDisk = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
     assert.equal(onDisk.briefings['session-a'].version, BRIEFING_VERSION)
     assert.equal(typeof onDisk.briefings['session-a'].injectedAt, 'string')
   })
@@ -526,8 +526,8 @@ test('a changed briefing version re-injects without force', async (t) => {
   await withAgents(t, agents, async (harness, home) => {
     // The session already received the previous protocol version; the doc has
     // changed since (8aa528d61e8dc229 -> the current BRIEFING_VERSION).
-    mkdirSync(join(home, 'fleetcord'), { recursive: true })
-    writeFileSync(join(home, 'fleetcord', 'state.json'), JSON.stringify({
+    mkdirSync(join(home, 'dsh-fleet'), { recursive: true })
+    writeFileSync(join(home, 'dsh-fleet', 'state.json'), JSON.stringify({
       version: 2,
       commanderSessionId: null,
       briefings: { 'session-a': { version: '8aa528d61e8dc229', injectedAt: '2026-11-29T07:02:59.228Z' } },
@@ -544,7 +544,7 @@ test('a changed briefing version re-injects without force', async (t) => {
     assert.equal(result.json.version, BRIEFING_VERSION)
     assert.equal(calls.length, 1)
     assert.match(calls[0].content[0].text, /派发一律用 fleetd/)
-    const onDisk = JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+    const onDisk = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
     assert.equal(onDisk.briefings['session-a'].version, BRIEFING_VERSION)
   })
 })
@@ -598,7 +598,7 @@ test('briefing awaits an async inject: rejected means no success record', async 
     const ok = await post()
     assert.equal(ok.status, 200)
     assert.equal(ok.json.injected, true)
-    const firstRecord = JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+    const firstRecord = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
     assert.equal(typeof firstRecord.briefings['session-a'].injectedAt, 'string')
 
     // A failed async inject must not be recorded; the next automatic call retries.
@@ -606,7 +606,7 @@ test('briefing awaits an async inject: rejected means no success record', async 
     const failed = await post(true)
     assert.equal(failed.status, 409)
     assert.match(failed.json.error, /queue rejected/)
-    const afterFailure = JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+    const afterFailure = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
     assert.equal(afterFailure.briefings['session-a'].injectedAt, firstRecord.briefings['session-a'].injectedAt)
     fail = false
     const retried = await post(true)
@@ -691,7 +691,7 @@ test('parseFleetReports accepts the prose format (numeric verdict, emoji-free)',
     '- **验收**：4 项通过，1 项未过',
     '- **证据**：job 789860 第 4 轮',
     '- **下一步**：盯终态',
-    '- **会话**：session-00000000-0000-0000-0000-000000000001',
+    '- **会话**：session-00000000-0000-0000-0000-000000000000',
   ].join('\n')
   const [report] = parseFleetReports(text)
   assert.equal(report.taskId, 'T06')
@@ -699,7 +699,7 @@ test('parseFleetReports accepts the prose format (numeric verdict, emoji-free)',
   assert.equal(report.status, 'verifying')
   assert.deepEqual(report.acceptance, { passed: 4, failed: 1 })
   assert.equal(report.round, 4)
-  assert.equal(report.workerSessionId, 'session-00000000-0000-0000-0000-000000000001')
+  assert.equal(report.workerSessionId, 'session-00000000-0000-0000-0000-000000000000')
 })
 
 test('parseFleetReports maps 待拍板/失败/返工/未知状态 honestly', () => {
@@ -751,8 +751,8 @@ test('v0.2 numeric verdicts decide passed only for a passed header', () => {
 
 test('v1 state migrates old reporter-as-worker shape but keeps the split shape', async (t) => {
   await withHome(t, async (harness, home) => {
-    mkdirSync(join(home, 'fleetcord'), { recursive: true })
-    writeFileSync(join(home, 'fleetcord', 'state.json'), JSON.stringify({
+    mkdirSync(join(home, 'dsh-fleet'), { recursive: true })
+    writeFileSync(join(home, 'dsh-fleet', 'state.json'), JSON.stringify({
       version: 1,
       commanderSessionId: 'session-commander',
       briefings: {},
@@ -899,7 +899,7 @@ function readJsonl(path) {
 }
 
 test('file relay keeps undelivered lines, drops delivered ones and dead-letters junk', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(paths.queue, [
@@ -937,7 +937,7 @@ test('file relay keeps undelivered lines, drops delivered ones and dead-letters 
 })
 
 test('file relay retries increment, skip before the interval, and end in dead-letter', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   const agents = { get: () => undefined }
@@ -970,7 +970,7 @@ test('file relay retries increment, skip before the interval, and end in dead-le
 })
 
 test('a line appended while the batch is being delivered is not lost', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(paths.queue, JSON.stringify({ sessionId: 'session-a', text: '第一条' }) + '\n', 'utf8')
@@ -1000,7 +1000,7 @@ test('a line appended while the batch is being delivered is not lost', async (t)
 })
 
 test('a queued line is delivered as soon as its session comes online', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(paths.queue, JSON.stringify({ sessionId: 'session-a', text: '上线后送到' }) + '\n', 'utf8')
@@ -1016,7 +1016,7 @@ test('a queued line is delivered as soon as its session comes online', async (t)
 })
 
 test('a live but throwing inject keeps the retry interval instead of burning the budget', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(paths.queue, JSON.stringify({ sessionId: 'session-a', text: '忙时别丢' }) + '\n', 'utf8')
@@ -1056,7 +1056,7 @@ test('a live but throwing inject keeps the retry interval instead of burning the
 })
 
 test('a processing batch left by a crash is delivered instead of being stranded', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(join(dir, 'relay-queue.processing.jsonl'), JSON.stringify({ sessionId: 'session-a', text: '遗留' }) + '\n', 'utf8')
@@ -1070,7 +1070,7 @@ test('a processing batch left by a crash is delivered instead of being stranded'
 })
 
 test('file relay prefers followup so an idle agent actually wakes', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(paths.queue, JSON.stringify({ sessionId: 'session-a', text: '继续' }) + '\n', 'utf8')
@@ -1111,7 +1111,7 @@ test('state POST persists sidebar removals and drops junk/duplicates', async (t)
     assert.deepEqual(post.json.state.hiddenSessions, ['session-a', 'session-b'])
     const get = await callRoute(harness.route('/fleet/api/state'))
     assert.deepEqual(get.json.state.hiddenSessions, ['session-a', 'session-b'])
-    const onDisk = JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+    const onDisk = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
     assert.deepEqual(onDisk.hiddenSessions, ['session-a', 'session-b'])
   })
 })
@@ -1277,7 +1277,7 @@ function spawnRequest(overrides = {}) {
 }
 
 test('spawn queue creates, names and prompts a new Session in order', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest({ cwd: dir })
@@ -1314,7 +1314,7 @@ test('spawn queue creates, names and prompts a new Session in order', async (t) 
 })
 
 test('spawn queue reports a create failure with a stable code', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1335,7 +1335,7 @@ test('spawn queue reports a create failure with a stable code', async (t) => {
 })
 
 test('spawn receipt keeps the real prompt failure code (session/agent-busy)', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1359,7 +1359,7 @@ test('spawn receipt keeps the real prompt failure code (session/agent-busy)', as
 })
 
 test('a failed rename is recorded but does not block the prompt', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1380,7 +1380,7 @@ test('a failed rename is recorded but does not block the prompt', async (t) => {
 })
 
 test('a create result carrying agentPreset is reported', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1397,7 +1397,7 @@ test('a create result carrying agentPreset is reported', async (t) => {
 
 
 test('spawn queue rejects a missing cwd before touching the host', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest({ cwd: join(dir, 'does-not-exist') })) + '\n', 'utf8')
@@ -1410,7 +1410,7 @@ test('spawn queue rejects a missing cwd before touching the host', async (t) => 
 })
 
 test('spawn queue bounds a hanging host call with spawn/timeout', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1427,7 +1427,7 @@ test('spawn queue bounds a hanging host call with spawn/timeout', async (t) => {
 })
 
 test('spawn queue reports an unsupported host instead of hanging', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1437,7 +1437,7 @@ test('spawn queue reports an unsupported host instead of hanging', async (t) => 
 })
 
 test('spawn queue dead-letters junk and rejects invalid fields without blocking valid lines', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, [
@@ -1462,7 +1462,7 @@ test('spawn queue dead-letters junk and rejects invalid fields without blocking 
 })
 
 test('a spawn request past its deadline is rejected when the named Session does not exist', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const late = spawnRequest({ id: 'spawn-late', expiresAt: new Date(Date.now() - 1000).toISOString() })
@@ -1484,7 +1484,7 @@ test('a spawn request past its deadline is rejected when the named Session does 
 })
 
 test('a crash replay of a delivered spawn observes the named Session instead of creating one', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1507,7 +1507,7 @@ test('a crash replay of a delivered spawn observes the named Session instead of 
 })
 
 test('a spawn batch left by a crash is recovered instead of being stranded', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(join(dir, 'spawn-queue.processing.jsonl'), JSON.stringify(spawnRequest({ id: 'spawn-left' })) + '\n', 'utf8')
@@ -1520,7 +1520,7 @@ test('a spawn batch left by a crash is recovered instead of being stranded', asy
 })
 
 test('a create that returns a fresh Session id delivers to it and reports that id', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1546,7 +1546,7 @@ test('a create that returns a fresh Session id delivers to it and reports that i
 })
 
 test('a crash replay recovers the recorded actual Session instead of creating another', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1577,7 +1577,7 @@ test('a crash replay recovers the recorded actual Session instead of creating an
 })
 
 test('a retry with the same session id reuses the prompt idempotency key', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const calls = []
@@ -1597,7 +1597,7 @@ test('a retry with the same session id reuses the prompt idempotency key', async
 })
 
 test('a replay into a Session rooted elsewhere is rejected', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest({ cwd: dir })
@@ -1619,7 +1619,7 @@ test('a replay into a Session rooted elsewhere is rejected', async (t) => {
 })
 
 test('a resolve failure that is not not-found is reported instead of creating a Session', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   writeFileSync(paths.queue, JSON.stringify(spawnRequest()) + '\n', 'utf8')
@@ -1641,7 +1641,7 @@ test('a resolve failure that is not not-found is reported instead of creating a 
 })
 
 test('a recorded Session that is locked is reported instead of replaced by a fresh create', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1667,7 +1667,7 @@ test('a recorded Session that is locked is reported instead of replaced by a fre
 })
 
 test('a retry with a new request id recovers the recorded actual Session', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest({ id: 'spawn-retry', sessionId: 'session-11111111-1111-1111-1111-111111111111' })
@@ -1693,7 +1693,7 @@ test('a retry with a new request id recovers the recorded actual Session', async
 })
 
 test('a create that returns a top-level sessionId is adopted and recorded', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1719,7 +1719,7 @@ test('a create that returns a top-level sessionId is adopted and recorded', asyn
 })
 
 test('a legacy agent-shaped create result is recorded as unparsed, never guessed', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1749,7 +1749,7 @@ test('a legacy agent-shaped create result is recorded as unparsed, never guessed
 })
 
 test('a create without a parsable Session id records its shape and is never re-created', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest()
@@ -1781,7 +1781,7 @@ test('a create without a parsable Session id records its shape and is never re-c
 })
 
 test('a spawn line whose result is already durable is not replayed', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-spawn-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-spawn-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = spawnPaths(dir)
   const request = spawnRequest({ id: 'spawn-done' })
@@ -1866,8 +1866,8 @@ test('completion notice names the child session and the reason', () => {
 
 /** Seed state.json directly: the host's readState is a pure reader. */
 function seedFleetState(home, { commander = 'session-commander', tasks = [] } = {}) {
-  mkdirSync(join(home, 'fleetcord'), { recursive: true })
-  writeFileSync(join(home, 'fleetcord', 'state.json'), JSON.stringify({
+  mkdirSync(join(home, 'dsh-fleet'), { recursive: true })
+  writeFileSync(join(home, 'dsh-fleet', 'state.json'), JSON.stringify({
     version: 2,
     commanderSessionId: commander,
     briefings: {},
@@ -1885,7 +1885,7 @@ function fleetTask(overrides = {}) {
 }
 
 function notifyFiles(home) {
-  const dir = join(home, 'fleetcord')
+  const dir = join(home, 'dsh-fleet')
   return {
     queue: join(dir, 'relay-queue.jsonl'),
     dead: join(dir, 'relay-dead.jsonl'),
@@ -1923,7 +1923,7 @@ test('a report already delivered suppresses the host turn-end wake', async (t) =
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask()] })
     const files = notifyFiles(home)
-    mkdirSync(join(home, 'fleetcord'), { recursive: true })
+    mkdirSync(join(home, 'dsh-fleet'), { recursive: true })
     // What tools/fleetd.py writes after `fleetd report` queued the wake.
     writeFileSync(files.sidecar, JSON.stringify({
       key: 'T01:1', state: 'sent', via: 'report', at: '2026-01-01T00:00:01.000Z',
@@ -1940,7 +1940,7 @@ test('a skipped self-report no longer suppresses the host turn-end wake', async 
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask()] })
     const files = notifyFiles(home)
-    mkdirSync(join(home, 'fleetcord'), { recursive: true })
+    mkdirSync(join(home, 'dsh-fleet'), { recursive: true })
     // tools/fleetd.py records this for every `report` without --reporter (the
     // default reporter is the commander), and for a commander-written card.
     // `skipped` documents a silent trigger; it is NOT a delivery, so it must
@@ -2010,14 +2010,14 @@ test('the turn-end diagnostics are readable through the read-only route', async 
     assert.equal(result.json.stats.sent, 1)
     assert.equal(result.json.recent.length, 1)
     assert.equal(result.json.recent[0].taskId, 'T01')
-    assert.equal(result.json.log, join(home, 'fleetcord', 'turn-end.log'))
+    assert.equal(result.json.log, join(home, 'dsh-fleet', 'turn-end.log'))
     const rejected = await callRoute(harness.route('/fleet/api/turn-end'), { method: 'POST' })
     assert.equal(rejected.status, 405, 'diagnostics are read-only')
   })
 })
 
 test('decideTurnEnd reports no-commander instead of dropping the observation', (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'fleetcord-test-'))
+  const home = mkdtempSync(join(tmpdir(), 'dsh-fleet-test-'))
   process.env.DSH_HOME = home
   t.after(() => { rmSync(home, { recursive: true, force: true }) })
   const decision = decideTurnEnd(
@@ -2033,7 +2033,7 @@ test('decideTurnEnd reports no-commander instead of dropping the observation', (
 })
 
 test('a composition without a session feed records hook=unavailable instead of silence', async (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'fleetcord-test-'))
+  const home = mkdtempSync(join(tmpdir(), 'dsh-fleet-test-'))
   process.env.DSH_HOME = home
   t.after(() => { rmSync(home, { recursive: true, force: true }) })
   const harness = createHarness({ withoutOn: true })
@@ -2041,11 +2041,11 @@ test('a composition without a session feed records hook=unavailable instead of s
   const stats = readTurnEndStats(turnEndDiagnosticPaths())
   assert.equal(stats.hook, 'unavailable')
   assert.equal(stats.observed, 0)
-  assert.equal(existsSync(join(home, 'fleetcord', 'turn-end.log')), false)
+  assert.equal(existsSync(join(home, 'dsh-fleet', 'turn-end.log')), false)
 })
 
 test('the relay drops a replayed wake whose stable id was already delivered', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-relay-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   const calls = []
@@ -2105,7 +2105,7 @@ test('R1: a suppressed turn-end is recorded in the pending summary and queryable
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask({ status: 'passed' })] })
     harness.emit('session/event', { id: 'session-worker' }, { type: 'turn/end' })
-    const file = join(home, 'fleetcord', 'pending-summary.jsonl')
+    const file = join(home, 'dsh-fleet', 'pending-summary.jsonl')
     const lines = readJsonl(file)
     assert.equal(lines.length, 1, 'every suppression leaves a durable line')
     assert.equal(lines[0].state, 'open')
@@ -2132,14 +2132,14 @@ test('R1: a delivered turn-end resolves the pending item and delivery is classif
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask({ status: 'passed' })] })
     harness.emit('session/event', { id: 'session-worker' }, { type: 'turn/end' })
-    const file = join(home, 'fleetcord', 'pending-summary.jsonl')
+    const file = join(home, 'dsh-fleet', 'pending-summary.jsonl')
     assert.equal(readPendingSummary(file).length, 1)
     // A new round with a normal card sends and closes its own item.
     seedFleetState(home, { tasks: [fleetTask({ round: 2 })] })
     harness.emit('session/event', { id: 'session-worker' }, { type: 'turn/end' })
     assert.equal(readPendingSummary(file).length, 1, 'round 1 stays open, round 2 is sent')
     assert.equal(readPendingSummary(file)[0].round, 1)
-    const log = readJsonl(join(home, 'fleetcord', 'turn-end.log'))
+    const log = readJsonl(join(home, 'dsh-fleet', 'turn-end.log'))
     assert.deepEqual(log.map((line) => line.delivery), ['suppressed', 'sent'])
     assert.equal(turnEndDelivery({ outcome: 'skipped', reason: 'no-commander' }), 'suppressed')
     assert.equal(turnEndDelivery({ outcome: 'pending', reason: 'queue-failed' }), 'failed')
@@ -2148,7 +2148,7 @@ test('R1: a delivered turn-end resolves the pending item and delivery is classif
 })
 
 test('R3: the relay resumes an idle session and logs the wake source', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-resume-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-resume-'))
   const home = join(dir, 'home')
   process.env.DSH_HOME = home
   t.after(() => {
@@ -2179,7 +2179,7 @@ test('R3: the relay resumes an idle session and logs the wake source', async (t)
 })
 
 test('R3: an unresumable target falls back to the pending summary with a log reason', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'fleetcord-resume-fail-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-resume-fail-'))
   const home = join(dir, 'home')
   process.env.DSH_HOME = home
   t.after(() => {
@@ -2195,7 +2195,7 @@ test('R3: an unresumable target falls back to the pending summary with a log rea
     resume: async () => { throw new Error('session persistence unavailable') },
   }
   assert.equal(await drainRelayQueue(agents, paths), 0)
-  const pending = readPendingSummary(join(home, 'fleetcord', 'pending-summary.jsonl'))
+  const pending = readPendingSummary(join(home, 'dsh-fleet', 'pending-summary.jsonl'))
   assert.equal(pending.length, 1)
   assert.equal(pending[0].kind, 'relay')
   assert.match(pending[0].reason, /resume failed/)
@@ -2209,7 +2209,7 @@ test('R3: an unresumable target falls back to the pending summary with a log rea
 test('R5: a reminder is dropped at delivery when the card is already final', async (t) => {
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask({ id: 'T07', status: 'passed', round: 1 })] })
-    const dir = join(home, 'fleetcord')
+    const dir = join(home, 'dsh-fleet')
     const paths = relayPaths(dir)
     writeFileSync(join(dir, 'pending-summary.jsonl'), JSON.stringify({
       key: 'unreported:T07:1', kind: 'unreported', taskId: 'T07', round: 1,
@@ -2246,7 +2246,7 @@ test('R5: a reminder is dropped at delivery when the card is already final', asy
 test('R5: a reminder for a non-final card is still delivered', async (t) => {
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask({ id: 'T08', status: 'verifying', round: 1 })] })
-    const dir = join(home, 'fleetcord')
+    const dir = join(home, 'dsh-fleet')
     const paths = relayPaths(dir)
     writeFileSync(paths.queue, JSON.stringify({
       id: 'fleet-reminder-reminder-t08-1',
@@ -2264,76 +2264,17 @@ test('R5: a reminder for a non-final card is still delivered', async (t) => {
 })
 
 function readState(home) {
-  return JSON.parse(readFileSync(join(home, 'fleetcord', 'state.json'), 'utf8'))
+  return JSON.parse(readFileSync(join(home, 'dsh-fleet', 'state.json'), 'utf8'))
 }
 
 // ---------------------------------------------------------------------------
 // N8: archive visibility — durable flag, host sweep, old-state compatibility
 // ---------------------------------------------------------------------------
 
-test('the auto-archive sweep only marks stale terminal cards and is idempotent', () => {
-  const now = Date.parse('2026-12-01T00:00:00.000Z')
-  const old = new Date(now - 25 * 3600_000).toISOString()
-  const young = new Date(now - 2 * 3600_000).toISOString()
-  const state = {
-    version: 2,
-    commanderSessionId: null,
-    briefings: {},
-    hiddenSessions: [],
-    updatedAt: old,
-    tasks: [
-      fleetTask({ id: 'T1', status: 'passed', updatedAt: old }),
-      fleetTask({ id: 'T2', status: 'failed', updatedAt: old }),
-      fleetTask({ id: 'T3', status: 'paused', updatedAt: old }),
-      fleetTask({ id: 'T4', status: 'passed', updatedAt: young }),
-      fleetTask({ id: 'T5', status: 'running', updatedAt: old }),
-      fleetTask({ id: 'T6', status: 'passed', updatedAt: old, archivedAt: '2026-11-01T00:00:00.000Z' }),
-    ],
-  }
-  assert.equal(archiveTerminalTasks(state, DEFAULT_ARCHIVE_HOURS, now), 3,
-    'passed/failed/paused older than the window are archived')
-  assert.equal(archiveTerminalTasks(state, DEFAULT_ARCHIVE_HOURS, now), 0,
-    'a second sweep archives nothing (idempotent)')
-  assert.equal(state.tasks[0].archivedAt, new Date(now).toISOString())
-  assert.equal(state.tasks[3].archivedAt, undefined, 'recent terminal cards stay visible')
-  assert.equal(state.tasks[4].archivedAt, undefined, 'active cards never archive')
-  assert.equal(state.tasks[5].archivedAt, '2026-11-01T00:00:00.000Z', 'existing marks are untouched')
-})
-
-test('the host persists the archive flag and reports its configured window', async (t) => {
-  await withHome(t, async (harness, home) => {
-    const previous = process.env.FLEET_ARCHIVE_HOURS
-    process.env.FLEET_ARCHIVE_HOURS = '1'
-    t.after(() => {
-      if (previous === undefined) delete process.env.FLEET_ARCHIVE_HOURS
-      else process.env.FLEET_ARCHIVE_HOURS = previous
-    })
-    seedFleetState(home, {
-      tasks: [
-        fleetTask({ id: 'T1', status: 'passed', updatedAt: new Date(Date.now() - 2 * 3600_000).toISOString() }),
-        fleetTask({ id: 'T2', status: 'running' }),
-      ],
-    })
-    assert.equal(await autoArchiveOnce(), 1)
-    const state = readState(home)
-    assert.equal(typeof state.tasks[0].archivedAt, 'string')
-    assert.equal(state.tasks[1].archivedAt, undefined)
-    assert.equal(await autoArchiveOnce(), 0, 'the sweep is idempotent across ticks')
-    const audit = readJsonl(join(home, 'fleetcord', 'archive-log.jsonl'))
-    assert.equal(audit.length, 1, 'one audit line per sweep that changed something')
-    assert.deepEqual(audit[0].taskIds, ['T1'])
-    assert.equal(audit[0].hours, 1)
-    const got = await callRoute(harness.route('/fleet/api/state'))
-    assert.equal(got.status, 200)
-    assert.equal(got.json.archiveHours, 1, 'the client learns the window from the host')
-    assert.equal(got.json.state.tasks[0].archivedAt, state.tasks[0].archivedAt)
-  })
-})
-
 test('old state without archivedAt still reads and is not rewritten by a GET', async (t) => {
   await withHome(t, async (harness, home) => {
     seedFleetState(home, { tasks: [fleetTask({ status: 'running' })] })
-    const file = join(home, 'fleetcord', 'state.json')
+    const file = join(home, 'dsh-fleet', 'state.json')
     const before = readFileSync(file, 'utf8')
     const got = await callRoute(harness.route('/fleet/api/state'))
     assert.equal(got.status, 200)

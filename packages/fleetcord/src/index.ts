@@ -1,11 +1,11 @@
 /**
- * fleetcord — HOST half (Node side).
+ * dsh-fleet — HOST half (Node side).
  *
  * Owns the command center's small persistent state (tasks / commander session /
  * briefing records) and exposes it through fenced JSON routes. The browser half
  * reads and writes it.
  *
- * State file: $DSH_HOME/fleetcord/state.json (falls back to ~/.dsh/...).
+ * State file: $DSH_HOME/dsh-fleet/state.json (falls back to ~/.dsh/...).
  * Written atomically (tmp + rename) and never contains credentials.
  *
  * Route prefix is plugin-owned `/fleet/api/*`; the host's own `/api/*` is
@@ -318,7 +318,7 @@ function dshHome(): string {
 }
 
 function stateFile(): string {
-  return join(dshHome(), 'fleetcord', 'state.json')
+  return join(dshHome(), 'dsh-fleet', 'state.json')
 }
 
 /** `session-<uuid>` and a bare `<uuid>` name the same Session (same rule as the client). */
@@ -512,9 +512,6 @@ function withStateLock<T>(work: () => T): Promise<T> {
  * state that never had the field stays readable (absent = not archived).
  */
 export const DEFAULT_ARCHIVE_HOURS = 24
-/** How often the host sweeps stale terminal cards; the sweep itself is idempotent. */
-const AUTO_ARCHIVE_POLL_MS = 5 * 60_000
-
 /** `FLEET_ARCHIVE_HOURS` (>= 0, default 24); invalid input falls back, never crashes. */
 export function archiveHoursFromEnv(env: Record<string, string | undefined> = process.env): number {
   const raw = env.FLEET_ARCHIVE_HOURS
@@ -535,66 +532,8 @@ export function taskArchivedAt(task: Pick<FleetTask, 'archivedAt'>): string | un
 }
 
 /**
- * Mark every terminal card whose last touch is older than `hours`.
- * Mutates the cards and returns how many were newly archived. Pure (no I/O) so
- * the timer, the CLI and the unit tests share one rule; a card that already has
- * `archivedAt` is left alone, which makes a second pass archive nothing.
- */
-export function archiveTerminalTasks(
-  state: FleetState,
-  hours: number,
-  now = Date.now(),
-  archivedIds?: string[],
-): number {
-  const cutoff = now - Math.max(0, hours) * 3600_000
-  const archivedAt = new Date(now).toISOString()
-  let changed = 0
-  for (const task of state.tasks) {
-    if (!isTerminalTask(task)) continue
-    if (taskArchivedAt(task) !== undefined) continue
-    const updated = Date.parse(typeof task.updatedAt === 'string' ? task.updatedAt : '')
-    if (Number.isNaN(updated) || updated >= cutoff) continue
-    task.archivedAt = archivedAt
-    changed += 1
-    if (archivedIds !== undefined) archivedIds.push(task.id)
-  }
-  return changed
-}
-
-/** Append-only audit trail for the sweep (`archivedAt` is the durable mark). */
-export function archiveLogPath(): string {
-  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord')
-  return join(dir, 'archive-log.jsonl')
-}
-
-/** One timer tick: archive stale terminal cards, persist atomically, log the count. */
-export async function autoArchiveOnce(hours = archiveHoursFromEnv(), now = Date.now()): Promise<number> {
-  return withStateLock(() => {
-    const state = readState()
-    const archivedIds: string[] = []
-    const count = archiveTerminalTasks(state, hours, now, archivedIds)
-    if (count === 0) return 0
-    state.updatedAt = new Date(now).toISOString()
-    writeState(state)
-    try {
-      // One line per sweep that actually changed something; the ids make the
-      // host-side archive auditable without re-reading state.json.
-      mkdirSync(dirname(archiveLogPath()), { recursive: true })
-      appendFileSync(archiveLogPath(), JSON.stringify({
-        at: new Date(now).toISOString(),
-        hours,
-        count,
-        taskIds: archivedIds,
-      }) + '\n', 'utf8')
-    } catch { /* the durable archivedAt marks already landed in state.json */ }
-    console.log('[fleetcord] auto-archived ' + String(count) + ' terminal task(s) older than ' + String(hours) + 'h')
-    return count
-  })
-}
-
-/**
  * File-drop bridge (A2A without the HTTP fence): a local process appends JSONL
- * lines `{sessionId, text, id?}` to `fleetcord/relay-queue.jsonl`; the host poll
+ * lines `{sessionId, text, id?}` to `dsh-fleet/relay-queue.jsonl`; the host poll
  * injects each line into that live session as a user message and records the
  * outcome in `relay-log.jsonl`.
  *
@@ -629,7 +568,7 @@ const MAX_RELAY_RETRIES = 180
 const RELAY_RETRY_DEADLINE_MS = 30 * 60 * 1000
 
 export function relayQueuePaths(): RelayQueuePaths {
-  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord')
+  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet')
   return { queue: join(dir, 'relay-queue.jsonl'), log: join(dir, 'relay-log.jsonl') }
 }
 
@@ -1055,10 +994,10 @@ export async function drainRelayQueue(
 
 /**
  * New-Session bridge (B′): a local process appends one JSON line
- * `{id, alias, cwd?, title?, prompt, sessionId?}` to `fleetcord/spawn-queue.jsonl`;
+ * `{id, alias, cwd?, title?, prompt, sessionId?}` to `dsh-fleet/spawn-queue.jsonl`;
  * the host creates the Session through the internal `sessionController` service,
  * names it, delivers the first prompt and appends the outcome to
- * `fleetcord/spawn-result.jsonl`.
+ * `dsh-fleet/spawn-result.jsonl`.
  *
  * Why a file queue: every `/fleet/api/*` route is fenced by the signed connection
  * cookie, so the sidecar CLI cannot call it. The bridge has the same trust boundary
@@ -1126,7 +1065,7 @@ const SPAWN_POLL_MS = 800
 const DEFAULT_SPAWN_STEP_TIMEOUT_MS = 120_000
 
 export function spawnQueuePaths(): SpawnQueuePaths {
-  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord')
+  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet')
   return { queue: join(dir, 'spawn-queue.jsonl'), result: join(dir, 'spawn-result.jsonl') }
 }
 
@@ -1577,7 +1516,7 @@ async function processSpawnRequest(
           code: error instanceof SpawnError ? error.code : hostErrorCode(error) ?? 'spawn/rename-failed',
           message: spawnErrorText(error),
         }
-        console.error('[fleetcord] spawn ' + request.id + ' rename failed (' + renameError.code + '): ' + renameError.message)
+        console.error('[dsh-fleet] spawn ' + request.id + ' rename failed (' + renameError.code + '): ' + renameError.message)
       }
     }
     step = 'prompt'
@@ -1721,7 +1660,7 @@ export interface NotifyLedgerPaths {
 }
 
 export function notifyLedgerPaths(): NotifyLedgerPaths {
-  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord')
+  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet')
   return {
     queue: join(dir, 'relay-queue.jsonl'),
     dead: join(dir, 'relay-dead.jsonl'),
@@ -1811,16 +1750,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function pendingSummaryFile(): string {
-  return join(dshHome(), 'fleetcord', PENDING_SUMMARY_FILE)
+  return join(dshHome(), 'dsh-fleet', PENDING_SUMMARY_FILE)
 }
 
 /** Reminder/block ledgers written by tools/fleetd.py; the relay resolves stale keys here. */
 function reminderLedgerFile(): string {
-  return join(dshHome(), 'fleetcord', 'reminder-alerts.jsonl')
+  return join(dshHome(), 'dsh-fleet', 'reminder-alerts.jsonl')
 }
 
 function blockLedgerFile(): string {
-  return join(dshHome(), 'fleetcord', 'blocked-notify.jsonl')
+  return join(dshHome(), 'dsh-fleet', 'blocked-notify.jsonl')
 }
 
 /**
@@ -1874,7 +1813,7 @@ function resolveNoticeLedger(
       resolvedAt: new Date().toISOString(),
     })
   } catch (error) {
-    console.error('[fleetcord] notice ledger resolve failed:', error)
+    console.error('[dsh-fleet] notice ledger resolve failed:', error)
   }
 }
 
@@ -1923,7 +1862,7 @@ function appendPendingSummary(entry: Record<string, unknown>): void {
   try {
     appendNotifyEntry(pendingSummaryFile(), { ...entry, at: entry.at ?? new Date().toISOString() })
   } catch (error) {
-    console.error('[fleetcord] pending summary append failed:', error)
+    console.error('[dsh-fleet] pending summary append failed:', error)
   }
 }
 
@@ -2102,7 +2041,7 @@ export interface TurnEndDiagnosticPaths {
 }
 
 export function turnEndDiagnosticPaths(): TurnEndDiagnosticPaths {
-  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'fleetcord')
+  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-fleet')
   return { log: join(dir, 'turn-end.log'), stats: join(dir, 'turn-end-stats.json') }
 }
 
@@ -2262,7 +2201,7 @@ export function markTurnEndHook(
   try {
     writeTurnEndStats(stats, paths)
   } catch (error) {
-    console.error('[fleetcord] turn-end diagnostics unavailable:', error)
+    console.error('[dsh-fleet] turn-end diagnostics unavailable:', error)
   }
 }
 
@@ -2285,13 +2224,13 @@ export function recordTurnEnd(
     mkdirSync(dirname(paths.log), { recursive: true })
     appendFileSync(paths.log, JSON.stringify(enriched) + '\n', 'utf8')
   } catch (error) {
-    console.error('[fleetcord] turn-end log append failed:', error)
+    console.error('[dsh-fleet] turn-end log append failed:', error)
   }
   recordPendingForTurnEnd(enriched)
   try {
     writeTurnEndStats(stats, paths)
   } catch (error) {
-    console.error('[fleetcord] turn-end stats write failed:', error)
+    console.error('[dsh-fleet] turn-end stats write failed:', error)
   }
   return stats
 }
@@ -2477,7 +2416,7 @@ async function drainSpawnQueueOnce(
         message: spawnError.message,
         sessionId: spawnError.sessionId,
       }))
-      console.error('[fleetcord] spawn ' + request.id + ' failed (' + spawnError.code + '): ' + spawnError.message)
+      console.error('[dsh-fleet] spawn ' + request.id + ' failed (' + spawnError.code + '): ' + spawnError.message)
     }
   }
   try {
@@ -2559,7 +2498,7 @@ function fenced(ctx: HostContext, handler: (req: HttpRequestLike, res: HttpRespo
         return
       }
       // Never echo parser/runtime internals to the browser; keep them in the log.
-      console.error('[fleetcord] route failed:', error)
+      console.error('[dsh-fleet] route failed:', error)
       sendJson(response, 500, { ok: false, error: 'internal error' })
     }
   }
@@ -2665,28 +2604,7 @@ export function apply(ctx: HostContext): void {
       }),
     })
     return () => { disposeHealth(); disposeState(); disposeTurnEnd(); disposePending() }
-  }, 'fleetcord: /fleet/api/*')
-
-  // Auto archive: terminal cards older than FLEET_ARCHIVE_HOURS (default 24h)
-  // get a durable `archivedAt` and leave the default sidebar list. Archiving
-  // never deletes data — the card stays in state.json and the UI can show it
-  // again — and the sweep is idempotent, so the first tick after a restart
-  // clears whatever accumulated while DSH was closed.
-  ctx.effect(() => {
-    const tick = (): void => {
-      // Read FLEET_ARCHIVE_HOURS per tick: an operator can adjust the window
-      // without reloading the plugin, and the client learns it from the route.
-      void autoArchiveOnce().catch((error) => {
-        console.error('[fleetcord] auto archive failed:', error)
-      })
-    }
-    // Let the host finish mounting before the first state read-modify-write:
-    // the sweep is not needed for visibility (the client applies the same age
-    // rule), so a startup delay costs nothing and avoids racing other writers.
-    const first = setTimeout(tick, 1000)
-    const timer = setInterval(tick, AUTO_ARCHIVE_POLL_MS)
-    return () => { clearTimeout(first); clearInterval(timer) }
-  }, 'fleetcord: auto archive')
+  }, 'dsh-fleet: /fleet/api/*')
 
   // Completion wake (path ③): the session feed is the hook. When a bound
   // worker's turn ends, queue ONE notice for the commander; the relay drain
@@ -2707,7 +2625,7 @@ export function apply(ctx: HostContext): void {
     markTurnEndHook('registered', diag)
     const paths = notifyLedgerPaths()
     const retry = (): void => {
-      try { retryPendingWakes(paths) } catch (error) { console.error('[fleetcord] wake retry failed:', error) }
+      try { retryPendingWakes(paths) } catch (error) { console.error('[dsh-fleet] wake retry failed:', error) }
     }
     retry()
     const timer = setInterval(retry, 5000)
@@ -2720,7 +2638,7 @@ export function apply(ctx: HostContext): void {
       } catch (error) {
         // A failed wake must never break the host's event delivery, but it must
         // still be visible: log it and count it as a skipped observation.
-        console.error('[fleetcord] completion wake failed:', error)
+        console.error('[dsh-fleet] completion wake failed:', error)
         recordTurnEnd({
           at: new Date().toISOString(),
           sessionId,
@@ -2735,7 +2653,7 @@ export function apply(ctx: HostContext): void {
       clearInterval(timer)
       try { off() } catch { /* already disposed */ }
     }
-  }, 'fleetcord: completion wake')
+  }, 'dsh-fleet: completion wake')
 
   // Report parsing lives in the fleet sidecar (`tools/fleetd.py parse-reports`):
   // it scans the durable session logs and upserts state.tasks, so rule changes
@@ -2891,7 +2809,7 @@ export function apply(ctx: HostContext): void {
         }),
       })
       return () => { dispose(); disposeRelay() }
-    }, 'fleetcord: /fleet/api/briefing')
+    }, 'dsh-fleet: /fleet/api/briefing')
 
     // File-drop bridge: works without the browser cookie, so the commander (or a
     // script on this machine) can wake any live session. Drains once on startup.
@@ -2905,7 +2823,7 @@ export function apply(ctx: HostContext): void {
         // them so a reload does not leak live agents.
         void disposeResumedRelayAgents()
       }
-    }, 'fleetcord: relay queue')
+    }, 'dsh-fleet: relay queue')
   })
 
   // New-Session bridge (B′): the only path from the local CLI to a fresh Session.
@@ -2915,12 +2833,12 @@ export function apply(ctx: HostContext): void {
     scoped.effect(() => {
       const tick = (): void => {
         void drainSpawnQueue(scoped.sessionController).catch((error) => {
-          console.error('[fleetcord] spawn queue drain failed:', error)
+          console.error('[dsh-fleet] spawn queue drain failed:', error)
         })
       }
       tick()
       const timer = setInterval(tick, SPAWN_POLL_MS)
       return () => { clearInterval(timer) }
-    }, 'fleetcord: spawn queue')
+    }, 'dsh-fleet: spawn queue')
   })
 }
