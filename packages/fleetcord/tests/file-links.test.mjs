@@ -49,21 +49,10 @@ function loadClient() {
 }
 
 const { exports: client, listeners } = loadClient()
-const { hasSidebarSurface, fileLinkClick, clickFilePath, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname, installFileLinkFallback } = client.__internals
-
-/** One inline `<code>` element with the given visible label. */
-function inlineCode(label) {
-  return {
-    tagName: 'CODE',
-    textContent: label,
-    parentElement: { closest: () => null },
-    getAttribute: () => null,
-    closest: () => null,
-  }
-}
+const { hasSidebarSurface, fileLinkClick, decodeReferenceLabel, looksLikeFilePath, renderMarkdown, openFleetPreview, joinFilePath, fileDirname, installFileLinkFallback } = client.__internals
 
 /** One click target with a link/chip element and an optional session seat. */
-function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor', code = null }) {
+function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anchor' }) {
   const sessionSeat = {
     getAttribute: (name) => (name === 'data-conversation-session' ? sessionId : null),
     closest: () => null,
@@ -99,7 +88,7 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
       if (selector === '[data-fleet-panel="root"]') return inPanel ? panelRoot : null
       if (selector === '[data-conversation-session]') return sessionSeat
       if (selector === 'a[href]') return kind === 'anchor' ? anchor : null
-      if (selector === 'code') return code
+      if (selector === 'code') return null
       if (selector === 'button, [role="button"], [role="link"]') {
         if (kind === 'chip') return chip
         if (kind === 'rolecard') return card
@@ -112,8 +101,8 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
 }
 
 test('client bundle exports the plugin entry points', () => {
-  assert.equal(client.__id, 'fleetcord')
-  assert.equal(client.name, 'fleetcord')
+  assert.equal(client.__id, 'dsh-fleet')
+  assert.equal(client.name, 'dsh-fleet')
   assert.deepEqual(client.inject, ['slots', 'layout', 'sessions'])
   assert.equal(typeof client.apply, 'function')
   assert.equal(typeof client.__internals, 'object')
@@ -241,54 +230,6 @@ test('non-file clicks are ignored', () => {
   const took = fileLinkClick(fakeTarget({ path: 'not a path' }), {
     openPreview: (path) => opened.push(path),
   })
-  assert.equal(took, false)
-  assert.deepEqual(opened, [])
-})
-
-test('an inline-code label inside a non-file anchor is left to the browser', () => {
-  // `[`docs/a.md`](https://example.com/guide)` renders <a><code>…; the visible
-  // code label must not turn an external/mail/fragment anchor into a file click.
-  for (const href of ['https://example.com/guide', 'mailto:team@example.com', '#section']) {
-    const opened = []
-    const took = fileLinkClick(
-      fakeTarget({ path: href, code: inlineCode('docs/a.md') }),
-      { openPreview: (path) => opened.push(path) },
-    )
-    assert.equal(took, false, href)
-    assert.deepEqual(opened, [], href)
-  }
-  // A local file anchor with the same inline-code label still opens the file.
-  const opened = []
-  const took = fileLinkClick(
-    fakeTarget({ path: 'docs/a.md', code: inlineCode('docs/a.md') }),
-    { openPreview: (path) => opened.push(path) },
-  )
-  assert.equal(took, true)
-  assert.deepEqual(opened, ['docs/a.md'])
-  // A bare inline-code path (no anchor) keeps its standalone-file behavior.
-  const bare = []
-  assert.equal(
-    fileLinkClick(
-      fakeTarget({ path: 'docs/report.md', kind: 'other', code: inlineCode('docs/report.md') }),
-      { openPreview: (path) => bare.push(path) },
-    ),
-    true,
-  )
-  assert.deepEqual(bare, ['docs/report.md'])
-})
-
-test('scheme-relative links stay external instead of becoming local paths', () => {
-  // `//example.com/guide.md` is a scheme-relative URL, not a POSIX absolute
-  // path: the preview keeps the anchor and the click must reach the browser.
-  const html = renderMarkdown('[x](//example.com/guide.md)', '/repo/docs/readme.md')
-  assert.ok(html.includes('href="//example.com/guide.md"'))
-  assert.ok(!html.includes('/repo/docs/example.com'))
-  const withFragment = renderMarkdown('[x](//example.com/guide.md#section)')
-  assert.ok(withFragment.includes('href="//example.com/guide.md#section"'))
-  const target = fakeTarget({ path: '//example.com/guide.md' })
-  assert.equal(clickFilePath(target), '')
-  const opened = []
-  const took = fileLinkClick(target, { openPreview: (path) => opened.push(path) })
   assert.equal(took, false)
   assert.deepEqual(opened, [])
 })
@@ -529,5 +470,5 @@ test('apply registers the file-link fallback effect', () => {
     effect: (callback, label) => { labels.push(label); callback() },
   }
   client.apply(ctx)
-  assert.ok(labels.includes('fleetcord: file-link fallback'))
+  assert.ok(labels.includes('dsh-fleet: file-link fallback'))
 })

@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "fleetcord",
   "version": "0.1.0",
   "description": "Fleet control plane for DSH sessions: task cards, events and a CLI for long-running coding agents.",
