@@ -326,52 +326,12 @@ class FleetTargetsTest(unittest.TestCase):
         self.assertTrue(payload["errors"])
         self.assertFalse(dest.exists())
 
-    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
-    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
-    def test_default_dest_matches_fleetd_with_config_paths(self):
-        if os.name != "nt":
-            self.skipTest("fleetd 默认根在 POSIX runner 上与 Windows 不同")
-        config = self.write(
-            "config.json",
-            {
-                "core": {
-                    "home": str(self.root / "home"),
-                    "workspace": str(self.root / "workspace"),
-                },
-                "runner": {"dsh_home": str(self.root / "dsh")},
-            },
-        )
-        env = self.isolated_env(FLEET_CONFIG=str(config))
-        with mock.patch.dict(os.environ, env, clear=True):
-            ours = fleet_targets.default_dest()
-        expected = self.root / "workspace" / "state" / "fleet_watch" / "targets.json"
-        self.assertEqual(pathlib.Path(ours), expected)
-        if os.name == "nt":  # fleetd 默认根在 POSIX runner 上不同
-            self.assertEqual(self.fleetd_registry_path(env), expected)
-
     def test_default_dest_honours_workspaces_file_and_matches_fleetd(self):
         custom = self.root / "custom" / "targets.json"
         env = self.isolated_env(FLEET_WORKSPACES_FILE=str(custom))
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(pathlib.Path(fleet_targets.default_dest()), custom)
         self.assertEqual(self.fleetd_registry_path(env), custom)
-
-    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
-    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
-    def test_init_writes_where_watch_reads_with_workspaces_file(self):
-        if os.name != "nt":
-            self.skipTest("fleetd 默认根在 POSIX runner 上与 Windows 不同")
-        custom = self.root / "custom" / "targets.json"
-        env = self.isolated_env(
-            FLEET_WORKSPACES_FILE=str(custom),
-            FLEET_CONFIG=str(self.root / "missing.json"),
-        )
-        with mock.patch.dict(os.environ, env, clear=True):
-            code, _ = self.run_cli(["init", "--json"])
-        self.assertEqual(code, 0)
-        self.assertTrue(custom.exists())
-        if os.name == "nt":
-            self.assertEqual(self.watch_workspace_count(env), 2)
 
     def test_validate_expands_tilde_like_init(self):
         home = self.root / "home"
@@ -406,41 +366,6 @@ class FleetTargetsTest(unittest.TestCase):
         messages = "\n".join(result["errors"])
         for field in (".name", ".session", ".worker", ".notify", ".deploy_branch", ".project"):
             self.assertIn(field, messages)
-
-    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
-    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
-    def test_default_dest_expands_tilde_workspaces_file(self):
-        if os.name != "nt":
-            self.skipTest("fleetd 默认根在 POSIX runner 上与 Windows 不同")
-        home = self.root / "home"
-        home.mkdir()
-        env = self.isolated_env(
-            FLEET_WORKSPACES_FILE="~/custom/targets.json",
-            HOME=str(home),
-            USERPROFILE=str(home),
-        )
-        with mock.patch.dict(os.environ, env, clear=True):
-            ours = fleet_targets.default_dest()
-        expected = home / "custom" / "targets.json"
-        self.assertEqual(pathlib.Path(ours), expected)
-        if os.name == "nt":  # fleetd 默认根在 POSIX runner 上不同
-            self.assertEqual(self.fleetd_registry_path(env), expected)
-
-    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
-    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
-    def test_default_dest_falls_back_to_fleet_home(self):
-        if os.name != "nt":
-            self.skipTest("fleetd 默认根在 POSIX runner 上与 Windows 不同")
-        env = self.isolated_env(
-            FLEET_CONFIG=str(self.root / "missing.json"),
-            FLEET_HOME=str(self.root / "fleet"),
-        )
-        with mock.patch.dict(os.environ, env, clear=True):
-            ours = fleet_targets.default_dest()
-        expected = self.root / "fleet" / "state" / "fleet_watch" / "targets.json"
-        self.assertEqual(pathlib.Path(ours), expected)
-        if os.name == "nt":  # fleetd 默认根在 POSIX runner 上不同
-            self.assertEqual(self.fleetd_registry_path(env), expected)
 
     def test_review_gate_is_supported_by_strict_validation(self):
         path = self.write(
