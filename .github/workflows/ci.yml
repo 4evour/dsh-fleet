@@ -204,8 +204,15 @@ jobs:
                       # A drive-letter path under one of the project's own documented
                       # roots is expected content, not a leak.
                       if label == "internal path":
+                          # The rule stops at whitespace, so a path like
+                          # "C:\\Program Files" arrives as "c:\\program"; accept a
+                          # truncated token when it is a prefix of an allowed root.
                           token = match.group(0).lower().replace("\\\\", "\\")
-                          if any(token.startswith(p.lower()) for p in ALLOWED_PATH_PREFIXES):
+                          if any(
+                              token.startswith(root.lower())
+                              or (len(token) >= 8 and root.lower().startswith(token))
+                              for root in ALLOWED_PATH_PREFIXES
+                          ):
                               continue
                       shown = text
                       if label == "secret token":
