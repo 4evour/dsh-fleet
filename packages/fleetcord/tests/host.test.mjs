@@ -691,7 +691,7 @@ test('parseFleetReports accepts the prose format (numeric verdict, emoji-free)',
     '- **验收**：4 项通过，1 项未过',
     '- **证据**：job 789860 第 4 轮',
     '- **下一步**：盯终态',
-    '- **会话**：session-c05213aa-ef33-4885-9b0c-b914f6792d2a',
+    '- **会话**：session-00000000-0000-0000-0000-000000000000',
   ].join('\n')
   const [report] = parseFleetReports(text)
   assert.equal(report.taskId, 'T06')
@@ -699,7 +699,7 @@ test('parseFleetReports accepts the prose format (numeric verdict, emoji-free)',
   assert.equal(report.status, 'verifying')
   assert.deepEqual(report.acceptance, { passed: 4, failed: 1 })
   assert.equal(report.round, 4)
-  assert.equal(report.workerSessionId, 'session-c05213aa-ef33-4885-9b0c-b914f6792d2a')
+  assert.equal(report.workerSessionId, 'session-00000000-0000-0000-0000-000000000000')
 })
 
 test('parseFleetReports maps 待拍板/失败/返工/未知状态 honestly', () => {
