@@ -14,7 +14,7 @@ const ctxRef = { current: undefined };
  * a plain page refresh then the host serves client bundles from disk (refresh is
  * enough); if it does not, only a DSH restart reloads them.
  */
-const CLIENT_BUILD_TAG = 'b1227';
+const CLIENT_BUILD_TAG = 'b1228';
 const FLEET_CSS = `
 .fleet-root {
   --f-bg: oklch(0.97 0.005 260);
@@ -1465,7 +1465,13 @@ function TaskList(props) {
                 : '最后活动 ' + new Date(taskLastActivityMs(task) ?? now.getTime()).toISOString() }, '最后 ' + relativeActivity(task, now.getTime())));
         meta.push(h('span', {
             key: 's',
-            title: task.workerSessionId === '' ? '汇报未包含 worker 会话；点击不跳转' : task.workerSessionId,
+            title: task.workerSessionId === ''
+                ? reporter !== undefined
+                    ? '未绑定 worker 会话；点击打开汇报人会话'
+                    : task.reporterSessionId
+                        ? '未绑定 worker 会话；点击尝试打开汇报人会话（未列出）'
+                        : '汇报未包含 worker 会话；点击不跳转'
+                : task.workerSessionId,
         }, sessionLabel));
         meta.push(h('span', {
             key: 'e',
@@ -2166,13 +2172,18 @@ function FleetPanel(props) {
     };
     const closeDetail = () => { setDetailOpen(false); };
     const openTask = (task) => {
-        // Only an explicit worker binding may open the right pane; the reporter is
-        // normally the commander, and showing it here would lie about the task.
-        if (task.workerSessionId === '')
+        // 优先用显式的 worker 绑定：宿主可能保留侧栏未列出的 subagent 会话，不能
+        // 因为 sessions 里查不到就否定绑定。卡片没有绑定（老汇报缺「会话」字段）
+        // 时退回汇报人会话，让点击至少落到一个真实会话上，而不是静默什么都不做
+        // ——这正是「点了没反应」的来源。
+        const hasWorker = task.workerSessionId !== '';
+        const target = hasWorker ? task.workerSessionId : (task.reporterSessionId ?? '');
+        if (target === '')
             return;
-        setWorkerParentId(task.reporterSessionId);
-        const actual = sessions.find((session) => sessionIdKey(session.id) === sessionIdKey(task.workerSessionId));
-        select(actual?.id ?? task.workerSessionId);
+        // 打开 worker 时父会话是汇报人；退回汇报人自己时不要再把它自己当父会话。
+        setWorkerParentId(hasWorker ? task.reporterSessionId : undefined);
+        const actual = sessions.find((session) => sessionIdKey(session.id) === sessionIdKey(target));
+        select(actual?.id ?? target);
     };
     const fallback = h('div', { className: 'fleet-warn' }, '宿主没有提供 conversation.content Factory，无法嵌入原生主对话。\n' +
         '请回到原生会话页继续（点左侧会话卡片或侧边栏）。');
