@@ -174,7 +174,7 @@ jobs:
               ),
               (
                   "internal path",
-                  re.compile(r"[A-Za-z]:\\[^\s`'\"]|\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+"),
+                  re.compile(r"[A-Za-z]:\\[^\s`'\"]+|\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+"),
               ),
           ]
 
@@ -202,8 +202,10 @@ jobs:
                           continue
                       # A drive-letter path under one of the project's own documented
                       # roots is expected content, not a leak.
-                      if label == "internal path" and match.group(0).startswith(ALLOWED_PATH_PREFIXES):
-                          continue
+                      if label == "internal path":
+                          token = match.group(0).lower()
+                          if any(token.startswith(p.lower()) for p in ALLOWED_PATH_PREFIXES):
+                              continue
                       shown = text
                       if label == "secret token":
                           shown = text.replace(match.group(0), match.group(0)[:6] + "***")
