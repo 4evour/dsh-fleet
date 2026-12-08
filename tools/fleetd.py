@@ -85,8 +85,11 @@ Commands
                          worker heartbeat. `--once`: read every bound worker's session
                          log (last event time/kind + open tool call) into
                          state/fleet_watch/beats.jsonl; idle > 5 min -> beat-stale,
-                         > 15 min -> beat-dead, both notify lead. `--task/--note`:
-                         active one-line progress, writes card lastBeatAt + beats.jsonl.
+                         > 15 min -> beat-dead. Only beat-dead notifies lead by default
+                         (beat-stale is log-only; FLEET_BEAT_NOTIFY=all restores both).
+                         `--task/--note`: active one-line progress, writes card
+                         lastBeatAt + beats.jsonl. `--config off|dead-only|all` saves
+                         the policy in the workspace registry.
   interject <alias|session> "一句话指令" [--wait-seconds N] [--json]
                          deliver one instruction into the CURRENT turn through DSH
                          `session/prompt` mode=steer (same turn, next step). Falls
@@ -7661,7 +7664,27 @@ def _queue_lead_notice(session_id, text, key):
 
 
 def command_beat(args):
-    """`beat --once` (passive) / `beat --task T07 --note ...` (active)."""
+    """`beat --once` (passive) / `beat --task --note` (active) / `--config MODE`."""
+    if getattr(args, "config", None):
+        try:
+            path = set_beat_notify_config(args.config)
+        except (FleetdError, OSError) as exc:
+            print("beat: %s" % exc, file=sys.stderr)
+            return 1
+        # When the caller also asked for a scan/update, stdout must stay a single
+        # machine-readable document: the confirmation goes to stderr instead.
+        combined = bool(getattr(args, "once", False) or getattr(args, "task", None))
+        stream = sys.stderr if combined else sys.stdout
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "beatNotify": args.config, "config": path},
+                             ensure_ascii=False), file=stream)
+        else:
+            print("心跳通知已设为 %s（%s）" % (args.config, path), file=stream)
+            print("  只报 dead（默认）：fleetd beat --config dead-only", file=stream)
+            print("  恢复全部变化/定期摘要：fleetd beat --config all", file=stream)
+            print("  全部关闭：fleetd beat --config off", file=stream)
+        if not combined:
+            return 0
     if getattr(args, "task", None):
         return _active_beat(args)
     return _passive_beat(args)
@@ -7669,6 +7692,8 @@ def command_beat(args):
 
 def _passive_beat(args):
     stale, dead = beat_thresholds(args)
+    mode = beat_notify_mode(_workspaces_config(), args)
+    notify_levels = BEAT_NOTIFY_LEVELS.get(mode, ())
     now_ms = int(time.time() * 1000)
     now_iso = iso_from_ms(now_ms)
     try:
@@ -7719,13 +7744,16 @@ def _passive_beat(args):
                 workers[sid] = {"level": "active", "lastEventMs": record.get("lastEventMs"),
                                 "at": now_iso}
             continue
-        if (previous_level == level and prior.get("lastEventMs") == record.get("lastEventMs")
-                and not (notify and prior.get("silent"))):
-            continue  # same idle epoch, already reported (or drained by a real notify)
+        if previous_level == level and prior.get("lastEventMs") == record.get("lastEventMs"):
+            if prior.get("suppressed") == mode:
+                continue  # already recorded under this policy: no duplicate log line
+            if not (notify and prior.get("silent")):
+                continue  # same idle epoch, already reported (or a quiet scan)
+        suppressed = None if level in notify_levels else "mode=%s" % mode
         text = _beat_alert_text(record, level)
         delivery = None
         queued = False
-        if notify and commander:
+        if suppressed is None and notify and commander:
             delivery = _queue_lead_notice(commander, text, "%s-%s" % (sid, level))
             queued = bool(delivery and delivery.get("queued"))
         event = {
@@ -7736,12 +7764,18 @@ def _passive_beat(args):
             "idleSeconds": record.get("idleSeconds"),
             "lastEventAt": record.get("lastEventAt"),
             "lastEventKind": record.get("lastEventKind"),
-            "text": text, "notify": delivery,
+            "text": text, "notify": delivery, "mode": mode,
         }
+        if suppressed:
+            # T339: beat-stale is log-only by default; keep the diagnostic trail.
+            event["suppressed"] = suppressed
         events.append(event)
         if queued:
             workers[sid] = {"level": level, "lastEventMs": record.get("lastEventMs"),
                             "at": now_iso, "notifiedAt": now_iso}
+        elif suppressed:
+            workers[sid] = {"level": level, "lastEventMs": record.get("lastEventMs"),
+                            "at": now_iso, "silent": True, "suppressed": mode}
         elif notify and commander:
             # A failed relay write must not consume the alert: clear the epoch
             # marker so the next --once retries the same stale/dead episode.
@@ -7759,7 +7793,8 @@ def _passive_beat(args):
     payload = {
         "generatedAt": now_iso, "staleSeconds": stale, "deadSeconds": dead,
         "beats": records, "alerts": events,
-        "commander": commander, "dryRun": dry_run,
+        "commander": commander, "dryRun": dry_run, "notifyMode": mode,
+        "notifyLevels": list(notify_levels),
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
@@ -7778,11 +7813,15 @@ def _passive_beat(args):
             _activity_phrase(record),
             record.get("state"),
             (" · note: " + str(record.get("note"))[:40]) if record.get("note") else ""))
+    print("\n通知策略：%s（只推 %s；--config off|dead-only|all 或 FLEET_BEAT_NOTIFY 可改）"
+          % (mode, ",".join(notify_levels) or "无"))
     for event in events:
         print("\n[%s] %s" % (event["kind"], event["text"]))
         delivery = event.get("notify") or {}
         if delivery.get("queued"):
             print("  -> lead relay queue (%s)" % delivery.get("messageId"))
+        elif event.get("suppressed"):
+            print("  -> 只写日志（%s），不通知" % event["suppressed"])
         elif delivery:
             print("  -> lead 未入队：%s" % delivery.get("error"))
     return 0
@@ -10173,6 +10212,97 @@ def _watch_requirements_audit(args, state, errors, now):
     return result
 
 
+# T339: heartbeat pushes are silent by default. Before this the resident watch
+# sent a "变化" line on every card/turn change and a "N分钟" summary every
+# `heartbeat_minutes`, so users received a message every 10 minutes even when the
+# task was healthy. The policy is now explicit and configurable:
+#   off        - never notify (diagnostics still go to the ledger/log)
+#   dead-only  - notify only when a worker is past the dead threshold (default)
+#   all        - legacy T212 behavior: state change + periodic summaries
+BEAT_NOTIFY_ENV = "FLEET_BEAT_NOTIFY"
+BEAT_NOTIFY_DEFAULT = "dead-only"
+BEAT_NOTIFY_MODES = ("off", "dead-only", "all")
+BEAT_NOTIFY_LEVELS = {
+    "off": (),
+    "dead-only": ("dead",),
+    "all": ("stale", "dead"),
+}
+BEAT_NOTIFY_ALIASES = {
+    "off": "off", "none": "off", "no": "off", "0": "off", "false": "off",
+    "disable": "off", "disabled": "off", "mute": "off", "dnd": "off",
+    "dead-only": "dead-only", "dead_only": "dead-only", "only-dead": "dead-only",
+    "only_dead": "dead-only", "dead": "dead-only",
+    "all": "all", "on": "all", "1": "all", "true": "all", "verbose": "all",
+}
+
+
+def normalize_beat_notify(value):
+    """Canonical `off|dead-only|all`, or None for an absent/unknown value."""
+    if isinstance(value, bool):
+        return "all" if value else "off"
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower()
+    if key == "":
+        return None
+    return BEAT_NOTIFY_ALIASES.get(key)
+
+
+def beat_notify_mode(cfg=None, args=None):
+    """Resolve the heartbeat policy: CLI > FLEET_BEAT_NOTIFY > config > default.
+
+    `cfg` is the workspace registry (`state/fleet_watch/targets.json`), whose
+    top-level `beat_notify` key is the user-facing switch.
+    """
+    override = getattr(args, "beat_notify", None) if args is not None else None
+    configured = cfg.get("beat_notify") if isinstance(cfg, dict) else None
+    for candidate in (override, os.environ.get(BEAT_NOTIFY_ENV), configured):
+        mode = normalize_beat_notify(candidate)
+        if mode is not None:
+            return mode
+    return BEAT_NOTIFY_DEFAULT
+
+
+def _beat_notify_arg(value):
+    """argparse type for `--beat-notify` and `beat --config`."""
+    mode = normalize_beat_notify(value)
+    if mode is None:
+        raise argparse.ArgumentTypeError("expected off|dead-only|all, got %r" % (value,))
+    return mode
+
+
+def set_beat_notify_config(mode):
+    """Persist the policy in the workspace registry (survives watch restarts)."""
+    path = workspace_registry_path()
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        raise FleetdError(
+            "还没有工作区登记表 %s；先运行 `python tools/fleet_targets.py init` 生成"
+            "（FLEET_WORKSPACES_FILE / FLEET_WORKSPACE 决定写到哪），再重试" % path)
+    except OSError as exc:
+        raise FleetdError("读不到 %s：%s" % (path, exc))
+    except ValueError as exc:
+        raise FleetdError("%s 不是合法 JSON：%s" % (path, exc))
+    if not isinstance(data, dict):
+        raise FleetdError("%s 顶层必须是对象" % path)
+    data["beat_notify"] = mode
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+    return path
+
+
 def _heartbeat_minutes(ws):
     raw = ws.get("heartbeat_minutes", HEARTBEAT_MINUTES_DEFAULT)
     try:
@@ -10198,9 +10328,29 @@ def _workspace_session_id(ws, aliases):
     return None, worker
 
 
-def _active_workspace_card(ws, cards, aliases):
-    """The newest non-terminal, non-archived card bound to this workspace."""
+def _card_worker_session_id(card, aliases):
+    """The card's bound worker session id (an alias is resolved when possible)."""
+    value = str((card or {}).get("workerSessionId") or "").strip()
+    if not value:
+        return ""
+    return str((aliases or {}).get(value.lower()) or value)
+
+
+def _active_workspace_card(ws, cards, aliases, session_id=None):
+    """The newest non-terminal, non-archived card bound to this workspace.
+
+    When `session_id` is given, cards bound to a *different* worker are dropped
+    first: two workspaces can share one path, and the newest card may belong to
+    the other worker. Cards with no binding stay eligible.
+    """
     related = _workspace_cards(ws, cards, aliases)
+    if session_id:
+        wanted = session_key(session_id)
+        owned = [task for task in related
+                 if not _card_worker_session_id(task, aliases)
+                 or session_key(_card_worker_session_id(task, aliases)) == wanted]
+        if owned:
+            related = owned
     related = sorted(related, key=lambda task: str(
         (task or {}).get("updatedAt") or (task or {}).get("reportedAt") or ""), reverse=True)
     for task in related:
@@ -10266,15 +10416,74 @@ def _heartbeat_change_class(prior_state, state_key):
 
 
 
-def _heartbeat_duration(snapshot, now):
-    started = parse_iso_timestamp(snapshot.get("turnStartedAt"))
-    if snapshot.get("turnRunning") and started is not None:
-        seconds = max(0, int((now - started).total_seconds()))
-        return "已跑 %dm%02ds" % (seconds // 60, seconds % 60)
+def _heartbeat_session_idle(snapshot):
+    """Raw seconds since the session log's last event (None when unknown)."""
     idle = snapshot.get("idleSeconds")
     if idle is None:
+        return None
+    try:
+        return max(0, int(idle))
+    except (TypeError, ValueError):
+        return None
+
+
+def _heartbeat_card_activity(card):
+    """The card's own newest activity timestamp (datetime), else None."""
+    for field in ("updatedAt", "reportedAt"):
+        stamp = parse_iso_timestamp((card or {}).get(field))
+        if stamp is not None:
+            return stamp
+    return None
+
+
+def _heartbeat_idle_seconds(snapshot, card, now):
+    """Seconds since the *card's* last activity, never the session's age.
+
+    A card can be created long after its session's last event (the alias/session
+    is reused), which made a task that had just started report "空闲 7213m".
+    `updatedAt`/`reportedAt` are the card's own activity markers; clamping the
+    session idle to them keeps the number meaningful. None when the session log
+    carried no event at all.
+    """
+    seconds = _heartbeat_session_idle(snapshot)
+    if seconds is None:
+        return None
+    card_at = _heartbeat_card_activity(card)
+    if card_at is None:
+        return seconds
+    try:
+        since = int((now - card_at).total_seconds())
+    except (TypeError, ValueError):
+        return seconds
+    return min(seconds, max(0, since))
+
+
+def _heartbeat_clock(value):
+    """`最后事件` 的钟点按本地时区显示（会话日志里是 UTC ISO）。"""
+    stamp = parse_iso_timestamp(value)
+    if stamp is None:
+        text = str(value or "-")
+        return text[11:19] if len(text) >= 19 else text
+    return stamp.astimezone().strftime("%H:%M:%S")
+
+
+def _heartbeat_duration(snapshot, card, now):
+    started = parse_iso_timestamp(snapshot.get("turnStartedAt"))
+    if snapshot.get("turnRunning") and started is not None:
+        card_at = _heartbeat_card_activity(card)
+        if card_at is not None and started < card_at:
+            # The running turn predates this card: report task age, not session age.
+            started = card_at
+        seconds = max(0, int((now - started).total_seconds()))
+        return "已跑 %dm%02ds" % (seconds // 60, seconds % 60)
+    idle = _heartbeat_idle_seconds(snapshot, card, now)
+    if idle is None or idle < 60:
         return "本 turn 已结束"
-    return "本 turn 已结束（空闲 %dm）" % (int(idle) // 60)
+    raw = _heartbeat_session_idle(snapshot)
+    if raw is not None and raw > idle:
+        # The session's last event predates this card: say "task", not "turn".
+        return "本任务 %dm 无新事件" % (idle // 60)
+    return "本 turn 已结束（空闲 %dm）" % (idle // 60)
 
 
 def _heartbeat_text(workspace, card, snapshot, kind, now):
@@ -10282,11 +10491,22 @@ def _heartbeat_text(workspace, card, snapshot, kind, now):
     task_ids = str(card.get("id") or "?")
     tool = (snapshot.get("openTools") or [None])[0] or snapshot.get("lastTool") or "-"
     last_kind = str(snapshot.get("lastEventKind") or "-")
-    last_at = str(snapshot.get("lastEventAt") or "-")
-    clock = last_at[11:19] if len(last_at) >= 19 else last_at
+    clock = _heartbeat_clock(snapshot.get("lastEventAt"))
     return ("【心跳·%s】%s · %s · 状态 %s · %s · 最后事件 %s %s · 当前工具 %s"
-            % (kind, workspace, task_ids, status, _heartbeat_duration(snapshot, now),
+            % (kind, workspace, task_ids, status, _heartbeat_duration(snapshot, card, now),
                last_kind, clock, tool))
+
+
+def _heartbeat_dead_text(workspace, card, snapshot, idle, dead_seconds, now):
+    """One actionable line for a worker past the dead threshold."""
+    status = str(card.get("status") or "?")
+    task_ids = str(card.get("id") or "?")
+    last_kind = str(snapshot.get("lastEventKind") or "-")
+    clock = _heartbeat_clock(snapshot.get("lastEventAt"))
+    threshold = max(1, int(dead_seconds) // 60)
+    return ("【心跳·dead】%s · %s · 状态 %s · 已 %dm 无事件（阈值 %dm，最后事件 %s %s）"
+            " · 建议 `fleetd interject` 问一句或换人"
+            % (workspace, task_ids, status, int(idle) // 60, threshold, last_kind, clock))
 
 
 def _session_active_within(session_id, now=None, minutes=10.0):
@@ -10431,18 +10651,19 @@ def _heartbeat_notify(session_id, text, workspace, errors):
 
 
 def _watch_heartbeats(cfg, cards, aliases, state, args, now, errors):
-    """Per-workspace state-change / N-minute heartbeats (T212).
+    """Per-workspace heartbeat pushes, gated by `beat_notify` (T212/T339).
 
-    - only non-terminal, running-ish cards;
-    - one push per meaningful state change (turn/tool/card);
-    - otherwise one summary per `heartbeat_minutes`;
-    - ledger update only after a successful relay enqueue, so a failed push
-      retries next cycle and a restart does not duplicate a sent line.
+    ``dead-only`` (default): no change/periodic pushes at all; one line per idle
+    epoch when a worker is past the dead threshold.
+    ``off``: never push; diagnostics stay in the heartbeat ledger and logs.
+    ``all``: legacy behavior (state change + one summary per `heartbeat_minutes`).
     """
     ledger = load_heartbeat_ledger()
     workers = ledger.setdefault("workers", {})
     pushed, skipped = [], []
     changed_ledger = False
+    mode = beat_notify_mode(cfg, args)
+    _stale, dead = beat_thresholds(args)
     if _audit_heartbeat_delivery(workers, now):
         changed_ledger = True
     for ws in cfg.get("workspaces") or []:
@@ -10457,47 +10678,79 @@ def _watch_heartbeats(cfg, cards, aliases, state, args, now, errors):
         if not session_id:
             skipped.append({"workspace": name, "reason": "no bound session"})
             continue
-        card = _active_workspace_card(ws, cards, aliases)
+        card = _active_workspace_card(ws, cards, aliases, session_id)
         if card is None:
             skipped.append({"workspace": name, "reason": "no non-terminal card"})
             continue
         status = str(card.get("status") or "")
+        bound = str(card.get("workerSessionId") or "").strip()
+        bound_id = aliases.get(bound.lower()) or bound
+        if bound and session_key(bound_id) != session_key(session_id):
+            # Paths can be shared by two workspaces; a card bound to another
+            # worker used to be attributed here ("内容审查单 t208 · T339").
+            skipped.append({"workspace": name,
+                            "reason": "card %s is bound to another worker"
+                                      % str(card.get("id") or "?")})
+            continue
         snapshot = session_activity(session_id, now_ms=int(now.timestamp() * 1000))
         if not (snapshot.get("turnRunning") or status in HEARTBEAT_ACTIVE_STATUSES):
             skipped.append({"workspace": name, "reason": "not running"})
             continue
         key = "%s|%s" % (name, session_id)
         prior = workers.get(key) if isinstance(workers.get(key), dict) else {}
-        state_key = _heartbeat_state_key(snapshot, card)
-        change = _heartbeat_change_class(prior.get("lastState"), state_key)
-        kind = None
-        if change == "hard":
-            # turn/start, turn/end or a card field change: always push.
-            kind = "变化"
-        elif change == "tool":
-            last = parse_iso_timestamp(prior.get("lastPushedAt"))
-            if last is not None and (now - last).total_seconds() < HEARTBEAT_TOOL_MERGE_SECONDS:
-                # Merge: remember the new tool so the next cycle is quiet and
-                # the next periodic summary carries it, but do not push now.
-                merged = dict(prior)
-                merged["lastState"] = state_key
-                merged["lastMergedAt"] = _local_iso(now)
-                merged["lastMergedTool"] = (_heartbeat_state_fields(state_key) or {}).get("tool")
-                workers[key] = merged
-                changed_ledger = True
-                skipped.append({"workspace": name,
-                                "reason": "tool switch merged (<%dmin)"
-                                          % int(HEARTBEAT_TOOL_MERGE_SECONDS // 60)})
-                continue
-            kind = "变化"
-        elif prior.get("lastPushedAt"):
-            last = parse_iso_timestamp(prior.get("lastPushedAt"))
-            if last is not None and (now - last).total_seconds() >= minutes * 60:
-                kind = "%g分钟" % minutes
-        if kind is None:
-            skipped.append({"workspace": name, "reason": "unchanged, not due"})
+        idle = _heartbeat_idle_seconds(snapshot, card, now)
+        if mode == "off":
+            skipped.append({"workspace": name, "reason": "beat_notify=off"})
             continue
-        text = _heartbeat_text(name, card, snapshot, kind, now)
+        if mode == "dead-only":
+            if idle is None or int(idle) <= dead:
+                skipped.append({"workspace": name,
+                                "reason": "not dead (idle %s)"
+                                          % ("?" if idle is None else "%ds" % int(idle))})
+                continue
+            # Dedupe on both signals: the session's last event and the card's own
+            # normalized activity time (updatedAt or reportedAt). Either one moving
+            # re-arms the notification for the next dead episode.
+            card_at = _heartbeat_card_activity(card)
+            epoch = "%s|%s" % (snapshot.get("lastEventMs"),
+                               card_at.isoformat() if card_at is not None else "")
+            if prior.get("lastDeadEpoch") == epoch and prior.get("lastDeadAt"):
+                skipped.append({"workspace": name, "reason": "dead already notified"})
+                continue
+            kind = "dead"
+            text = _heartbeat_dead_text(name, card, snapshot, idle, dead, now)
+            dead_epoch = epoch
+        else:
+            state_key = _heartbeat_state_key(snapshot, card)
+            change = _heartbeat_change_class(prior.get("lastState"), state_key)
+            kind = None
+            if change == "hard":
+                # turn/start, turn/end or a card field change: always push.
+                kind = "变化"
+            elif change == "tool":
+                last = parse_iso_timestamp(prior.get("lastPushedAt"))
+                if last is not None and (now - last).total_seconds() < HEARTBEAT_TOOL_MERGE_SECONDS:
+                    # Merge: remember the new tool so the next cycle is quiet and
+                    # the next periodic summary carries it, but do not push now.
+                    merged = dict(prior)
+                    merged["lastState"] = state_key
+                    merged["lastMergedAt"] = _local_iso(now)
+                    merged["lastMergedTool"] = (_heartbeat_state_fields(state_key) or {}).get("tool")
+                    workers[key] = merged
+                    changed_ledger = True
+                    skipped.append({"workspace": name,
+                                    "reason": "tool switch merged (<%dmin)"
+                                              % int(HEARTBEAT_TOOL_MERGE_SECONDS // 60)})
+                    continue
+                kind = "变化"
+            elif prior.get("lastPushedAt"):
+                last = parse_iso_timestamp(prior.get("lastPushedAt"))
+                if last is not None and (now - last).total_seconds() >= minutes * 60:
+                    kind = "%g分钟" % minutes
+            if kind is None:
+                skipped.append({"workspace": name, "reason": "unchanged, not due"})
+                continue
+            text = _heartbeat_text(name, card, snapshot, kind, now)
         if getattr(args, "dry_run", False):
             pushed.append({"workspace": name, "kind": kind, "text": text,
                            "dryRun": True, "messageId": None})
@@ -10511,9 +10764,10 @@ def _watch_heartbeats(cfg, cards, aliases, state, args, now, errors):
         if not delivery:
             skipped.append({"workspace": name, "reason": "relay enqueue failed"})
             continue
-        workers[key] = {
+        entry = {
             "workspace": name, "worker": worker, "sessionId": session_id,
-            "lastState": state_key, "lastPushedAt": _local_iso(now),
+            "lastState": _heartbeat_state_key(snapshot, card),
+            "lastPushedAt": _local_iso(now),
             "lastEventAt": snapshot.get("lastEventAt"),
             "lastEventKind": snapshot.get("lastEventKind"),
             "cardStatus": status, "cardId": card.get("id"),
@@ -10521,6 +10775,10 @@ def _watch_heartbeats(cfg, cards, aliases, state, args, now, errors):
             "lastKind": kind, "lastMessageId": delivery.get("messageId"),
             "lastTarget": target, "lastOutcome": "queued",
         }
+        if mode == "dead-only":
+            entry["lastDeadEpoch"] = dead_epoch
+            entry["lastDeadAt"] = _local_iso(now)
+        workers[key] = entry
         changed_ledger = True
         pushed.append({"workspace": name, "kind": kind, "text": text,
                        "messageId": delivery.get("messageId"),
@@ -10531,7 +10789,7 @@ def _watch_heartbeats(cfg, cards, aliases, state, args, now, errors):
         if save_error:
             errors.append("heartbeat ledger: %s" % save_error)
     return {"pushed": pushed, "skipped": skipped, "ledger": heartbeat_ledger_path(),
-            "saveError": save_error}
+            "mode": mode, "saveError": save_error}
 
 
 def _watch_worker_events(events_state, cfg, cards, aliases, now, stale_minutes):
@@ -10920,8 +11178,9 @@ def _resident_watch(args, interval):
     _watch_console("watch: pid=%d interval=%.1fs lock=%s log=%s stop=%s"
                    % (os.getpid(), interval, lock_path, watch_log_path(),
                       fleet_watch_stop_path()))
-    _watch_log("watch start pid=%d interval=%.1fs notify=%s at %s"
-               % (os.getpid(), interval, getattr(args, "notify", None), started))
+    _watch_log("watch start pid=%d interval=%.1fs notify=%s beatNotify=%s at %s"
+               % (os.getpid(), interval, getattr(args, "notify", None),
+                  beat_notify_mode(_workspaces_config(), args), started))
     # T216: a drifted lead/commander alias makes heartbeats target a dead
     # session. Surface it once at startup instead of rediscovering it silently.
     try:
@@ -11286,6 +11545,10 @@ def main():
                       help="beat-dead threshold in seconds (default 900 / FLEET_BEAT_DEAD_SECONDS)")
     beat.add_argument("--no-notify", dest="no_notify", action="store_true",
                       help="scan/mark only: do not queue beat-stale/beat-dead messages for lead")
+    beat.add_argument("--config", metavar="MODE", type=_beat_notify_arg,
+                      help="persist the heartbeat policy to the workspace config "
+                           "(state/fleet_watch/targets.json): off|dead-only|all; "
+                           "default dead-only")
     beat.add_argument("--dry-run", dest="dry_run", action="store_true",
                       help="do not write beats.jsonl / beat-events.jsonl / alert state")
     beat.add_argument("--json", action="store_true", help="machine-readable output")
@@ -11383,6 +11646,13 @@ def main():
     watch.add_argument("--notify", nargs="?", const="lead", default=None, metavar="ALIAS",
                        help="wake this alias for watch events and as heartbeat fallback "
                             "(bare --notify means lead); per-workspace notify wins")
+    watch.add_argument("--beat-notify", dest="beat_notify", type=_beat_notify_arg,
+                       metavar="MODE", default=None,
+                       help="heartbeat notification policy for this run: off|dead-only|all "
+                            "(default dead-only / FLEET_BEAT_NOTIFY / config beat_notify)")
+    watch.add_argument("--dead-seconds", dest="dead_seconds", type=float, metavar="N",
+                       help="heartbeat dead threshold in seconds (default 900 / "
+                            "FLEET_BEAT_DEAD_SECONDS)")
     watch.add_argument("--dry-run", dest="dry_run", action="store_true",
                        help="do not queue notifications or advance the heartbeat ledger "
                             "(event cursors are still updated)")

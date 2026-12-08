@@ -79,9 +79,48 @@ fleetd beat --once                 # 被动扫描所有 worker 的会话日志
 fleetd interject web "改方向：先停循环，立刻回报你看到这条消息" --wait-seconds 30
 ```
 
-- **beat**：worker 每完成一个主要步骤写一句进度，`fleetd inbox` / `threads` 会显示「最后活动 / 当前进度」；5 分钟无事件告警，15 分钟建议换人。
+- **beat**：worker 每完成一个主要步骤写一句进度，`fleetd inbox` / `threads` 会显示「最后活动 / 当前进度」。
 - **interject**：紧急改方向用；原生 steer 在同一个 turn 的下一个 step 生效，失败会降级（明确打印），退出码语义见 `fleetd interject --help`。
 - 普通补充/不急的追加仍用 `send`；长文别走 interject。
+
+### 2.3.1 心跳通知策略（默认只报 dead）
+
+心跳是给**总监工**看的诊断通道，不该变成每 10 分钟一条的噪声。默认策略 `dead-only`：
+
+| 模式 | 行为 |
+| --- | --- |
+| `off` | 完全不通知。常驻 watch 在写台账之前就跳过（所以 `heartbeat-ledger.json` 不会更新）；要看诊断用 `fleetd watch --once --json` 的 `heartbeats.skipped` 或 `fleetd beat --once` 的 `beat-events.jsonl` |
+| `dead-only`（默认） | 只在 worker 超过 `dead` 阈值（默认 900s / 15 分钟）时推一条；`beat-stale`（默认 >300s）只写日志 |
+| `all` | 旧行为：状态变化推「变化」+ 每 `heartbeat_minutes` 推一条「N分钟」摘要，`beat-stale`/`beat-dead` 都通知 |
+
+任务卡 `failed` / `blocked` 的汇报通知不受影响，照旧推送（见 §3）。
+
+**一键关闭 / 开回来**（写入 `state/fleet_watch/targets.json` 的 `beat_notify`，watch 直接读取，无需改命令行）：
+
+```bash
+fleetd beat --config off        # 全部关闭心跳通知
+fleetd beat --config dead-only  # 恢复默认：只报 dead
+fleetd beat --config all        # 全部开回来（旧行为）
+```
+
+其它等价开关（优先级从高到低）：
+
+1. 单次运行：`fleetd watch --beat-notify off|dead-only|all`
+2. 环境变量：`FLEET_BEAT_NOTIFY=off|dead-only|all`（覆盖配置文件）
+3. 配置项：`state/fleet_watch/targets.json` 顶层 `beat_notify`
+4. 默认：`dead-only`
+
+常用别名也接受：`none/no/0/false/disable/mute/dnd` → `off`；`on/1/true/verbose/dead/only-dead` → `all` 或 `dead-only`。
+
+阈值可调：`FLEET_BEAT_DEAD_SECONDS` / `FLEET_BEAT_STALE_SECONDS`，或 `fleetd watch --dead-seconds N`、`fleetd beat --once --dead-seconds N`。
+
+诊断不丢：
+
+- `state/fleet_watch/beat-events.jsonl` 照常记录每个 `beat-stale` / `beat-dead`；被策略拦下的行带 `"suppressed": "mode=dead-only"`，`"notify": null`。
+- `state/fleet_watch/heartbeat-ledger.json` 记录每个工作区的 `lastPushedAt` / `lastDeadAt`（`off` 模式不写），`fleetd watch --once --json` 的 `heartbeats.skipped` 会说明这一轮为什么没推（`not dead (idle 320s)` / `beat_notify=off` / `dead already notified`）。
+- 常驻 `watch` 的启动行会打印生效策略：`watch start ... beatNotify=dead-only`。
+
+`【心跳·…】` 里的「空闲 N m」按**任务卡**的 `updatedAt` 计算，并被会话日志的 last-event 夹住，不会再把复用旧会话的新任务报成「空闲 7213m」；两者相差很大时改用「本任务 Nm 无新事件」。
 
 ### 2.4 查别名
 

@@ -436,5 +436,30 @@ class FleetTargetsTest(unittest.TestCase):
         self.assertTrue(any("review_gate" in item for item in result["errors"]))
 
 
+    def test_beat_notify_key_validates(self):
+        """`fleetd beat --config` writes this key, so validate --strict must accept it."""
+        for policy in ("off", "dead-only", "all", "none", "on"):
+            data = {"stale_minutes": 20, "beat_notify": policy,
+                    "workspaces": [_workspace()]}
+            result = fleet_targets.validate_targets(data)
+            self.assertEqual(result["errors"], [], policy)
+            self.assertEqual(result["warnings"], [], policy)
+        bad = fleet_targets.validate_targets({"beat_notify": "sometimes", "workspaces": []})
+        self.assertTrue(any("beat_notify" in error for error in bad["errors"]), bad)
+
+    def test_beat_notify_contract_matches_fleetd(self):
+        """The validator and the writer must accept exactly the same values."""
+        sys.path.insert(0, str(TOOLS))
+        import fleetd
+
+        self.assertEqual(set(fleet_targets.BEAT_NOTIFY_VALUES),
+                         set(fleetd.BEAT_NOTIFY_MODES))
+        self.assertEqual(fleet_targets.BEAT_NOTIFY_ALIASES, fleetd.BEAT_NOTIFY_ALIASES)
+
+    def test_template_beat_notify_is_valid(self):
+        data = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+        self.assertIn(data.get("beat_notify"), fleet_targets.BEAT_NOTIFY_VALUES)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,19 @@ TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TOOL_DIR)
 DEFAULT_TEMPLATE = os.path.join(REPO_ROOT, "examples", "targets.example.json")
 
-TOP_LEVEL_KEYS = {"workspaces", "stale_minutes"}
+TOP_LEVEL_KEYS = {"workspaces", "stale_minutes", "beat_notify"}
+# Heartbeat notification policy written by `fleetd beat --config` and read by
+# `fleetd watch`. Canonical values plus the aliases fleetd normalizes; the
+# cross-module test `test_beat_notify_contract_matches_fleetd` keeps the two
+# lists identical.
+BEAT_NOTIFY_VALUES = ("off", "dead-only", "all")
+BEAT_NOTIFY_ALIASES = {
+    "off": "off", "none": "off", "no": "off", "0": "off", "false": "off",
+    "disable": "off", "disabled": "off", "mute": "off", "dnd": "off",
+    "dead-only": "dead-only", "dead_only": "dead-only", "only-dead": "dead-only",
+    "only_dead": "dead-only", "dead": "dead-only",
+    "all": "all", "on": "all", "1": "all", "true": "all", "verbose": "all",
+}
 WORKSPACE_KEYS = {
     "name",
     "path",
@@ -306,6 +318,14 @@ def validate_targets(data):
             errors.append("stale_minutes: 必须是数字")
         elif stale <= 0:
             errors.append("stale_minutes: 必须大于 0")
+
+    if "beat_notify" in data:
+        policy = data["beat_notify"]
+        if not isinstance(policy, str):
+            errors.append("beat_notify: 必须是字符串")
+        elif policy.strip().lower() not in BEAT_NOTIFY_ALIASES:
+            errors.append("beat_notify: 只接受 %s（或别名），收到 %r"
+                          % ("/".join(BEAT_NOTIFY_VALUES), policy))
 
     return {"errors": errors, "warnings": warnings, "workspaces": count}
 

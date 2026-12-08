@@ -35,6 +35,7 @@ python tools/fleet_targets.py validate ~/.dsh/fleetcord/state/fleet_watch/target
 |---|---|---|---|
 | `workspaces` | 是 | 数组 | 工作区列表；为空时 watch 不采集任何工作区 |
 | `stale_minutes` | 否 | 数字 > 0 | worker 静默阈值（分钟），默认 20 |
+| `beat_notify` | 否 | `off` / `dead-only` / `all` | 心跳通知策略，默认 `dead-only`：只推 dead，`beat-stale` 只写日志；`all` 恢复旧行为，`off` 全关。`fleetd beat --config <mode>` 会写这个键（别名如 `none`/`on` 也接受） |
 
 `workspaces[]`：
 

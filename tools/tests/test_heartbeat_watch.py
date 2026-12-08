@@ -55,11 +55,14 @@ class WatchHeartbeatTest(unittest.TestCase):
         self.write_state()
         self.write_workspace_config()
         self.write_log(2)
+        self._beat_env = os.environ.pop(fleetd.BEAT_NOTIFY_ENV, None)
 
     def _restore(self):
         for name, value in self._saved.items():
             setattr(fleetd, name, value)
         fleetd._SESSION_TAIL_CACHE.clear()
+        if self._beat_env is not None:
+            os.environ[fleetd.BEAT_NOTIFY_ENV] = self._beat_env
 
     def write_targets(self, data):
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
@@ -79,11 +82,13 @@ class WatchHeartbeatTest(unittest.TestCase):
         }
         (self.home / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
-    def write_workspace_config(self, **workspace):
+    def write_workspace_config(self, beat_notify=None, **workspace):
         entry = {"name": "ws", "path": "/work/ws", "worker": "w1",
                  "notify": "lead", "heartbeat_minutes": 10}
         entry.update(workspace)
         cfg = {"stale_minutes": 999, "workspaces": [entry]}
+        if beat_notify is not None:
+            cfg["beat_notify"] = beat_notify
         pathlib.Path(fleetd.workspace_registry_path()).write_text(json.dumps(cfg), encoding="utf-8")
 
     def write_log(self, tool_count=2, base=None, final_tool="pwsh"):
@@ -117,7 +122,11 @@ class WatchHeartbeatTest(unittest.TestCase):
 
     def args(self, **overrides):
         values = {"once": True, "json": False, "notify": None, "dry_run": False,
-                  "stale_minutes": 999, "object": None, "interval": 30}
+                  "stale_minutes": 999, "object": None, "interval": 30,
+                  # Legacy T212 behavior is opt-in now; pass beat_notify=None
+                  # to exercise the shipped default (dead-only).
+                  "beat_notify": "all", "stale_seconds": None,
+                  "dead_seconds": None}
         values.update(overrides)
         return mock.Mock(**values)
 
@@ -390,6 +399,180 @@ class WatchHeartbeatTest(unittest.TestCase):
         self.assertEqual(five["heartbeats"]["pushed"], [])
         ten = fleetd.watch_cycle(self.args(), cycle=3, now=T0 + datetime.timedelta(minutes=10))
         self.assertEqual(len(ten["heartbeats"]["pushed"]), 1)
+
+
+    def iso(self, when):
+        return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def test_default_policy_is_dead_only_and_six_minute_idle_is_silent(self):
+        """T339: a stale-but-alive worker must not push anything by default."""
+        self.write_log(base=T0 - datetime.timedelta(minutes=6))
+        self.write_state(card_overrides={"updatedAt": self.iso(T0 - datetime.timedelta(minutes=6))})
+        first = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        self.assertEqual(first["heartbeats"]["mode"], "dead-only")
+        self.assertEqual(first["heartbeats"]["pushed"], [])
+        self.assertEqual(self.heartbeats(), [])
+        self.assertIn("not dead (idle 360s)",
+                      json.dumps(first["heartbeats"]["skipped"], ensure_ascii=False))
+        # Five minutes later it is still below the 15-minute dead threshold: silent.
+        second = fleetd.watch_cycle(self.args(beat_notify=None), cycle=2,
+                                    now=T0 + datetime.timedelta(minutes=5))
+        self.assertEqual(second["heartbeats"]["pushed"], [])
+        self.assertEqual(self.heartbeats(), [])
+
+    def test_dead_only_notifies_once_past_dead_threshold(self):
+        self.write_log(base=T0 - datetime.timedelta(minutes=30))
+        self.write_state(card_overrides={"updatedAt": self.iso(T0 - datetime.timedelta(minutes=30))})
+        first = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        pushed = first["heartbeats"]["pushed"]
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["kind"], "dead")
+        self.assertIn("【心跳·dead】", pushed[0]["text"])
+        self.assertIn("已 30m 无事件", pushed[0]["text"])
+        self.assertEqual(len(self.heartbeats()), 1)
+        # Same idle epoch: exactly one notification, not one per cycle.
+        second = fleetd.watch_cycle(self.args(beat_notify=None), cycle=2,
+                                    now=T0 + datetime.timedelta(minutes=1))
+        self.assertEqual(second["heartbeats"]["pushed"], [])
+        self.assertEqual(len(self.heartbeats()), 1)
+        # A new session event re-arms the epoch; dead again -> a new notification.
+        self.write_log(base=T0 - datetime.timedelta(minutes=9))
+        third = fleetd.watch_cycle(self.args(beat_notify=None), cycle=3,
+                                   now=T0 + datetime.timedelta(minutes=8))
+        self.assertEqual(len(third["heartbeats"]["pushed"]), 1)
+        self.assertEqual(len(self.heartbeats()), 2)
+
+    def test_notify_off_never_pushes(self):
+        self.write_log(base=T0 - datetime.timedelta(hours=2))
+        payload = fleetd.watch_cycle(self.args(beat_notify="off"), cycle=1, now=T0)
+        self.assertEqual(payload["heartbeats"]["mode"], "off")
+        self.assertEqual(payload["heartbeats"]["pushed"], [])
+        self.assertEqual(self.heartbeats(), [])
+        self.assertIn("beat_notify=off",
+                      json.dumps(payload["heartbeats"]["skipped"], ensure_ascii=False))
+
+    def test_config_beat_notify_off_is_honoured(self):
+        self.write_log(base=T0 - datetime.timedelta(hours=2))
+        self.write_workspace_config(beat_notify="off")
+        payload = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        self.assertEqual(payload["heartbeats"]["pushed"], [])
+        self.assertEqual(self.heartbeats(), [])
+
+    def test_env_override_wins_over_config(self):
+        self.write_log(base=T0 - datetime.timedelta(hours=2))
+        self.write_workspace_config(beat_notify="off")
+        with mock.patch.dict(os.environ, {fleetd.BEAT_NOTIFY_ENV: "all"}):
+            payload = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        self.assertEqual(payload["heartbeats"]["mode"], "all")
+        self.assertEqual(len(payload["heartbeats"]["pushed"]), 1)
+        self.assertIn("变化", payload["heartbeats"]["pushed"][0]["text"])
+
+    def test_idle_is_clamped_to_card_activity_not_session_age(self):
+        """The 7213m bug: an old session reused by a new card must not report days."""
+        self.write_log(base=T0 - datetime.timedelta(days=5))
+        self.write_state(card_overrides={"updatedAt": self.iso(T0 - datetime.timedelta(minutes=2))})
+        running = fleetd.watch_cycle(self.args(beat_notify="all"), cycle=1, now=T0)
+        text = running["heartbeats"]["pushed"][0]["text"]
+        self.assertNotIn("7213", text)
+        self.assertNotIn("7200m", text)
+        self.assertIn("已跑 2m", text)
+
+        # Same session, turn already finished: the line must talk about the card.
+        ended = [
+            event("turn/start", 1, T0 - datetime.timedelta(days=5), turn=1),
+            event("tool/call", 2, T0 - datetime.timedelta(days=5), turn=1, step=1,
+                  callId="call-1", name="pwsh", arguments="{}"),
+            event("turn/end", 3, T0 - datetime.timedelta(days=5) + datetime.timedelta(seconds=5),
+                  turn=1),
+        ]
+        self.log.write_bytes(zstd.ZstdCompressor().compress(
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in ended).encode("utf-8")))
+        fleetd._SESSION_TAIL_CACHE.clear()
+        done = fleetd.watch_cycle(self.args(beat_notify="all", dry_run=True), cycle=2,
+                                  now=T0 + datetime.timedelta(seconds=30))
+        text = done["heartbeats"]["pushed"][0]["text"]
+        self.assertIn("本任务 2m 无新事件", text)
+        self.assertNotIn("空闲 7200m", text)
+
+    def test_card_bound_to_another_worker_is_not_attributed(self):
+        self.write_state(card_overrides={"workerSessionId": "session-other"})
+        payload = fleetd.watch_cycle(self.args(beat_notify="all"), cycle=1, now=T0)
+        self.assertEqual(payload["heartbeats"]["pushed"], [])
+        self.assertIn("another worker",
+                      json.dumps(payload["heartbeats"]["skipped"], ensure_ascii=False))
+
+    def test_dead_threshold_is_configurable(self):
+        self.write_log(base=T0 - datetime.timedelta(minutes=2))
+        self.write_state(card_overrides={"updatedAt": self.iso(T0 - datetime.timedelta(minutes=2))})
+        payload = fleetd.watch_cycle(
+            self.args(beat_notify=None, dead_seconds=60, stale_seconds=30),
+            cycle=1, now=T0)
+        self.assertEqual(len(payload["heartbeats"]["pushed"]), 1)
+        self.assertEqual(payload["heartbeats"]["pushed"][0]["kind"], "dead")
+
+    def test_dead_epoch_rearms_after_a_card_only_update(self):
+        """A card update alone moves the clamped idle; the next dead episode re-alerts."""
+        self.write_log(base=T0 - datetime.timedelta(minutes=40))
+        self.write_state(card_overrides={"updatedAt": self.iso(T0 - datetime.timedelta(minutes=40))})
+        first = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        self.assertEqual(len(first["heartbeats"]["pushed"]), 1)
+        # The card is refreshed by an external writer: idle drops back to ~0.
+        self.write_state(card_overrides={"updatedAt": self.iso(T0)})
+        quiet = fleetd.watch_cycle(self.args(beat_notify=None), cycle=2,
+                                   now=T0 + datetime.timedelta(minutes=1))
+        self.assertEqual(quiet["heartbeats"]["pushed"], [])
+        # 40 minutes later it is dead again, with no new session event at all.
+        again = fleetd.watch_cycle(self.args(beat_notify=None), cycle=3,
+                                   now=T0 + datetime.timedelta(minutes=41))
+        self.assertEqual(len(again["heartbeats"]["pushed"]), 1)
+        self.assertEqual(len(self.heartbeats()), 2)
+
+    def write_cards(self, cards, commander="session-lead"):
+        state = {
+            "version": 2, "commanderSessionId": commander, "briefings": {},
+            "tasks": cards, "hiddenSessions": [], "updatedAt": self.iso(T0),
+        }
+        (self.home / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    def card(self, card_id, session, updated_at=None, reported_at=None):
+        value = {
+            "id": card_id, "title": "probe", "workspace": "D:\\ws",
+            "workerSessionId": session, "reporterSessionId": "session-lead",
+            "status": "running", "round": 1, "owner": "w1",
+        }
+        if updated_at is not None:
+            value["updatedAt"] = self.iso(updated_at)
+        if reported_at is not None:
+            value["reportedAt"] = self.iso(reported_at)
+        return value
+
+    def test_shared_path_picks_the_card_owned_by_this_worker(self):
+        """Two workers on one path: the other worker's newer card must not shadow ours."""
+        self.write_log(base=T0 - datetime.timedelta(minutes=30))
+        self.write_cards([
+            self.card("T2", "session-other", updated_at=T0),
+            self.card("T1", "session-w1", updated_at=T0 - datetime.timedelta(minutes=30)),
+        ])
+        payload = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        pushed = payload["heartbeats"]["pushed"]
+        self.assertEqual(len(pushed), 1, json.dumps(payload["heartbeats"]["skipped"],
+                                                    ensure_ascii=False))
+        self.assertIn("T1", pushed[0]["text"])
+
+    def test_reported_at_only_card_rearms_after_refresh(self):
+        """A card with only `reportedAt` must re-alert on the next dead episode."""
+        self.write_log(base=T0 - datetime.timedelta(minutes=40))
+        self.write_cards([self.card("T3", "session-w1", reported_at=T0 - datetime.timedelta(minutes=40))])
+        first = fleetd.watch_cycle(self.args(beat_notify=None), cycle=1, now=T0)
+        self.assertEqual(len(first["heartbeats"]["pushed"]), 1)
+        self.write_cards([self.card("T3", "session-w1", reported_at=T0)])
+        quiet = fleetd.watch_cycle(self.args(beat_notify=None), cycle=2,
+                                   now=T0 + datetime.timedelta(minutes=1))
+        self.assertEqual(quiet["heartbeats"]["pushed"], [])
+        again = fleetd.watch_cycle(self.args(beat_notify=None), cycle=3,
+                                   now=T0 + datetime.timedelta(minutes=41))
+        self.assertEqual(len(again["heartbeats"]["pushed"]), 1)
+        self.assertEqual(len(self.heartbeats()), 2)
 
 
 if __name__ == "__main__":
