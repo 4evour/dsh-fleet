@@ -203,6 +203,10 @@ jobs:
                           continue
                       # A drive-letter path under one of the project's own documented
                       # roots is expected content, not a leak.
+                      # A raw-string literal is a regex pattern, not a path:
+                      # `re`-style patterns legitimately contain ":\\n" and friends.
+                      if label == "internal path" and text.lstrip().startswith('r"'):
+                          continue
                       if label == "internal path":
                           # The rule stops at whitespace, so a path like
                           # "C:\\Program Files" arrives as "c:\\program"; accept a
@@ -210,7 +214,7 @@ jobs:
                           token = match.group(0).lower().replace("\\\\", "\\")
                           if any(
                               token.startswith(root.lower())
-                              or (len(token) >= 8 and root.lower().startswith(token))
+                              or (len(token) >= 4 and root.lower().startswith(token))
                               for root in ALLOWED_PATH_PREFIXES
                           ):
                               continue

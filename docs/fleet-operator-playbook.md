@@ -66,7 +66,7 @@ python D:\dsh-fleet\tools\docs_lookup.py "error code" --json # 机读（给脚�
 python D:\dsh-fleet\tools\docs_lookup.py 凭据 --raw-only     # 只输出 /raw URL，直接贴任务书
 ```
 
-- **数据源**：`state\knowledge-lighthouse\index.md`（80 条标题/摘要）+ `D:\project-lighthouse\docs`（245 篇 md 正文，只读）。工具只读，不写任何文件。
+- **数据源**：`state\knowledge-lighthouse\index.md`（80 条标题/摘要）+ `<内部资料目录>`（245 篇 md 正文，只读）。工具只读，不写任何文件。
 - **排序**：命中全部关键词 > 部分命中；同覆盖率内 标题 > 摘要 > 正文。无命中会给出建议关键词（不返回空结果装成功）。
 - **派单前**：把命中的 `/raw` URL 写进任务书【参考资料】；一条都没命中就写「无命中 + 试过的关键词」，不得略过。
 - **worker 交付摘要必须写引用**：`引用：<标题> · <仓库相对路径> · <raw URL>`（可多条）。**一条都没引用要写原因**（例：查了 x/y 均无命中，按本仓文档 xxx 实施）；不写引用也不写原因，视为交付摘要不完整，验收不通过。
