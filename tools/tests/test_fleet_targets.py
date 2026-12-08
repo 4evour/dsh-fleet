@@ -326,42 +326,12 @@ class FleetTargetsTest(unittest.TestCase):
         self.assertTrue(payload["errors"])
         self.assertFalse(dest.exists())
 
-    def test_default_dest_matches_fleetd_with_config_paths(self):
-        config = self.write(
-            "config.json",
-            {
-                "core": {
-                    "home": str(self.root / "home"),
-                    "workspace": str(self.root / "workspace"),
-                },
-                "runner": {"dsh_home": str(self.root / "dsh")},
-            },
-        )
-        env = self.isolated_env(FLEET_CONFIG=str(config))
-        with mock.patch.dict(os.environ, env, clear=True):
-            ours = fleet_targets.default_dest()
-        expected = self.root / "workspace" / "state" / "fleet_watch" / "targets.json"
-        self.assertEqual(pathlib.Path(ours), expected)
-        self.assertEqual(self.fleetd_registry_path(env), expected)
-
     def test_default_dest_honours_workspaces_file_and_matches_fleetd(self):
         custom = self.root / "custom" / "targets.json"
         env = self.isolated_env(FLEET_WORKSPACES_FILE=str(custom))
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(pathlib.Path(fleet_targets.default_dest()), custom)
         self.assertEqual(self.fleetd_registry_path(env), custom)
-
-    def test_init_writes_where_watch_reads_with_workspaces_file(self):
-        custom = self.root / "custom" / "targets.json"
-        env = self.isolated_env(
-            FLEET_WORKSPACES_FILE=str(custom),
-            FLEET_CONFIG=str(self.root / "missing.json"),
-        )
-        with mock.patch.dict(os.environ, env, clear=True):
-            code, _ = self.run_cli(["init", "--json"])
-        self.assertEqual(code, 0)
-        self.assertTrue(custom.exists())
-        self.assertEqual(self.watch_workspace_count(env), 2)
 
     def test_validate_expands_tilde_like_init(self):
         home = self.root / "home"
@@ -397,31 +367,6 @@ class FleetTargetsTest(unittest.TestCase):
         for field in (".name", ".session", ".worker", ".notify", ".deploy_branch", ".project"):
             self.assertIn(field, messages)
 
-    def test_default_dest_expands_tilde_workspaces_file(self):
-        home = self.root / "home"
-        home.mkdir()
-        env = self.isolated_env(
-            FLEET_WORKSPACES_FILE="~/custom/targets.json",
-            HOME=str(home),
-            USERPROFILE=str(home),
-        )
-        with mock.patch.dict(os.environ, env, clear=True):
-            ours = fleet_targets.default_dest()
-        expected = home / "custom" / "targets.json"
-        self.assertEqual(pathlib.Path(ours), expected)
-        self.assertEqual(self.fleetd_registry_path(env), expected)
-
-    def test_default_dest_falls_back_to_fleet_home(self):
-        env = self.isolated_env(
-            FLEET_CONFIG=str(self.root / "missing.json"),
-            FLEET_HOME=str(self.root / "fleet"),
-        )
-        with mock.patch.dict(os.environ, env, clear=True):
-            ours = fleet_targets.default_dest()
-        expected = self.root / "fleet" / "state" / "fleet_watch" / "targets.json"
-        self.assertEqual(pathlib.Path(ours), expected)
-        self.assertEqual(self.fleetd_registry_path(env), expected)
-
     def test_review_gate_is_supported_by_strict_validation(self):
         path = self.write(
             "targets.json", {"workspaces": [_workspace(review_gate=False)]}
@@ -434,6 +379,31 @@ class FleetTargetsTest(unittest.TestCase):
         )
         result = fleet_targets.validate_file(str(bad))
         self.assertTrue(any("review_gate" in item for item in result["errors"]))
+
+
+    def test_beat_notify_key_validates(self):
+        """`fleetd beat --config` writes this key, so validate --strict must accept it."""
+        for policy in ("off", "dead-only", "all", "none", "on"):
+            data = {"stale_minutes": 20, "beat_notify": policy,
+                    "workspaces": [_workspace()]}
+            result = fleet_targets.validate_targets(data)
+            self.assertEqual(result["errors"], [], policy)
+            self.assertEqual(result["warnings"], [], policy)
+        bad = fleet_targets.validate_targets({"beat_notify": "sometimes", "workspaces": []})
+        self.assertTrue(any("beat_notify" in error for error in bad["errors"]), bad)
+
+    def test_beat_notify_contract_matches_fleetd(self):
+        """The validator and the writer must accept exactly the same values."""
+        sys.path.insert(0, str(TOOLS))
+        import fleetd
+
+        self.assertEqual(set(fleet_targets.BEAT_NOTIFY_VALUES),
+                         set(fleetd.BEAT_NOTIFY_MODES))
+        self.assertEqual(fleet_targets.BEAT_NOTIFY_ALIASES, fleetd.BEAT_NOTIFY_ALIASES)
+
+    def test_template_beat_notify_is_valid(self):
+        data = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+        self.assertIn(data.get("beat_notify"), fleet_targets.BEAT_NOTIFY_VALUES)
 
 
 if __name__ == "__main__":

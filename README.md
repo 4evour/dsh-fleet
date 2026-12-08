@@ -52,7 +52,7 @@ python tools/fleetd.py --help
 python tools/fleetd.py report --task T01 --status verifying \
   --acceptance 2/3 --note "示例：2 项通过，1 项待修" \
   --owner lead --next-action "把失败点发回 worker" \
-  --reporter session-00000000-0000-0000-0000-000000000000
+  --reporter session-<uuid>
 python tools/fleetd.py brief
 ```
 
@@ -127,7 +127,7 @@ v0.1 有意保持窄：
 
 - 无遥测；除 Tracker 的只读 REST 调用外不联网。
 - `state/`、`logs/`、`*.jsonl`、`.env` 一律不进 git（见 `.gitignore`）。
-- 示例数据全部为合成占位（`session-00000000-…`、`gitlab.example.com`、`D:\work\repo-a`）。
+- 示例数据全部为合成占位（`session-00000000-…`、`gitlab.example.com`、`/srv/repo-a`）。
 
 ## License
 

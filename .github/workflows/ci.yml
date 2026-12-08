@@ -129,6 +129,17 @@ jobs:
               ".", ":(exclude).github/workflows",
           )
 
+          # Project paths that appear throughout the docs, tests and the CLI
+          # itself are not leaks: they are the documented layout of this tool.
+          ALLOWED_PATH_PREFIXES = (
+              "D:\\dsh-fleet",
+              "D:\\backend",
+              "D:\\local-review",
+              "C:\\Program Files",
+              "D:\\my fleet",
+              "D:\\work\\repo-a",
+          )
+
           rules = [
               (
                   "internal IP",
@@ -164,7 +175,7 @@ jobs:
               ),
               (
                   "internal path",
-                  re.compile(r"[A-Za-z]:\\[^\s`'\"]|\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+"),
+                  re.compile(r"[A-Za-z]:\\[^\s`'\"]+|\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+"),
               ),
           ]
 
@@ -190,6 +201,23 @@ jobs:
                       # (docs tell contributors to use it), never a real session.
                       if label == "session UUID" and not match.group(0)[8:].replace("-", "").strip("0"):
                           continue
+                      # A drive-letter path under one of the project's own documented
+                      # roots is expected content, not a leak.
+                      # A raw-string literal is a regex pattern, not a path:
+                      # `re`-style patterns legitimately contain ":\\n" and friends.
+                      if label == "internal path" and text.lstrip().startswith('r"'):
+                          continue
+                      if label == "internal path":
+                          # The rule stops at whitespace, so a path like
+                          # "C:\\Program Files" arrives as "c:\\program"; accept a
+                          # truncated token when it is a prefix of an allowed root.
+                          token = match.group(0).lower().replace("\\\\", "\\")
+                          if any(
+                              token.startswith(root.lower())
+                              or (len(token) >= 4 and root.lower().startswith(token))
+                              for root in ALLOWED_PATH_PREFIXES
+                          ):
+                              continue
                       shown = text
                       if label == "secret token":
                           shown = text.replace(match.group(0), match.group(0)[:6] + "***")

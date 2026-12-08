@@ -172,6 +172,7 @@ records:
             "PYTHONUTF8": "1",
         })
         self.env.pop("DSH_WEB_URL", None)
+        self.env.pop("FLEET_BEAT_NOTIFY", None)
         self.env.pop("FLEET_DSH_URL", None)
         self.write_state([self.card()])
 
@@ -201,6 +202,10 @@ records:
             env=env or self.env, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout,
         )
+
+    def run_fleetd_all(self, *args):
+        """Legacy `beat_notify=all` (stale + dead push) for the pre-T339 tests."""
+        return self.run_fleetd(*args, env=dict(self.env, FLEET_BEAT_NOTIFY="all"))
 
     def base_ms(self):
         return int(time.time() * 1000)
@@ -250,7 +255,7 @@ records:
 
     def test_beat_stale_then_dead_push_lead_with_dedupe(self):
         self.write_activity(offset_seconds=100)
-        stale = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+        stale = self.run_fleetd_all("beat", "--once", "--stale-seconds", "50",
                                 "--dead-seconds", "500", "--json")
         self.assertEqual(stale.returncode, 0, stale.stderr)
         stale_payload = json.loads(stale.stdout)
@@ -259,11 +264,11 @@ records:
         self.assertIn("beat-stale", queue)
         self.assertIn("session-lead999", queue)
         # Same idle epoch: no duplicate alert.
-        again = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+        again = self.run_fleetd_all("beat", "--once", "--stale-seconds", "50",
                                 "--dead-seconds", "500", "--json")
         self.assertEqual(json.loads(again.stdout)["alerts"], [])
         # Escalate to dead with the reduced thresholds (equivalent to 15 min).
-        dead = self.run_fleetd("beat", "--once", "--stale-seconds", "10",
+        dead = self.run_fleetd_all("beat", "--once", "--stale-seconds", "10",
                                "--dead-seconds", "20", "--json")
         self.assertEqual(dead.returncode, 0, dead.stderr)
         dead_payload = json.loads(dead.stdout)
@@ -431,7 +436,7 @@ records:
         self.write_activity(offset_seconds=100)
         queue_path = self.fleet_home / "relay-queue.jsonl"
         queue_path.mkdir()  # a directory makes the append fail (OSError)
-        first = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+        first = self.run_fleetd_all("beat", "--once", "--stale-seconds", "50",
                                 "--dead-seconds", "500", "--json")
         self.assertEqual(first.returncode, 0, first.stderr)
         first_alert = json.loads(first.stdout)["alerts"][0]
@@ -439,7 +444,7 @@ records:
         queue_path.rmdir()
         # The failed delivery must not consume the episode: the same idle epoch
         # still alerts on the next pass, and now the relay write succeeds.
-        second = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+        second = self.run_fleetd_all("beat", "--once", "--stale-seconds", "50",
                                  "--dead-seconds", "500", "--json")
         self.assertEqual(second.returncode, 0, second.stderr)
         second_alerts = json.loads(second.stdout)["alerts"]
@@ -492,6 +497,91 @@ records:
             os.environ.update(original)
         self.assertTrue(cookie.startswith("dsh-auth-"))
         self.assertEqual(cookie.split("=", 1)[1].count("."), 2)
+
+
+    def test_beat_stale_is_log_only_by_default(self):
+        """T339: beat-stale stays in beat-events.jsonl but never reaches the user."""
+        self.write_activity(offset_seconds=100)
+        first = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+                                "--dead-seconds", "500", "--json")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        payload = json.loads(first.stdout)
+        self.assertEqual(payload["notifyMode"], "dead-only")
+        self.assertEqual([event["kind"] for event in payload["alerts"]], ["beat-stale"])
+        self.assertEqual(payload["alerts"][0]["suppressed"], "mode=dead-only")
+        queue = self.fleet_home / "relay-queue.jsonl"
+        self.assertFalse(queue.exists() and "beat-stale" in queue.read_text(encoding="utf-8"))
+        events = self.workspace / "state" / "fleet_watch" / "beat-events.jsonl"
+        lines = [line for line in events.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        event = json.loads(lines[0])
+        self.assertEqual(event["kind"], "beat-stale")
+        self.assertEqual(event["suppressed"], "mode=dead-only")
+        self.assertIsNone(event["notify"])
+        # The same idle epoch is not re-logged on every scan.
+        again = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+                                "--dead-seconds", "500", "--json")
+        self.assertEqual(json.loads(again.stdout)["alerts"], [])
+        lines = [line for line in events.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+
+    def test_beat_dead_still_notifies_by_default(self):
+        self.write_activity(offset_seconds=100)
+        dead = self.run_fleetd("beat", "--once", "--stale-seconds", "50",
+                               "--dead-seconds", "80", "--json")
+        self.assertEqual(dead.returncode, 0, dead.stderr)
+        payload = json.loads(dead.stdout)
+        self.assertEqual([event["kind"] for event in payload["alerts"]], ["beat-dead"])
+        self.assertNotIn("suppressed", payload["alerts"][0])
+        self.assertIn("beat-dead",
+                      (self.fleet_home / "relay-queue.jsonl").read_text(encoding="utf-8"))
+
+    def test_beat_config_off_silences_everything_then_dead_only_restores(self):
+        config = self.workspace / "state" / "fleet_watch" / "targets.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"stale_minutes": 20, "workspaces": []}), encoding="utf-8")
+        off = self.run_fleetd("beat", "--config", "off", "--json")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["beat_notify"], "off")
+        self.write_activity(offset_seconds=100)
+        result = self.run_fleetd("beat", "--once", "--stale-seconds", "10",
+                                 "--dead-seconds", "20", "--json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["notifyMode"], "off")
+        self.assertEqual([event["kind"] for event in payload["alerts"]], ["beat-dead"])
+        self.assertEqual(payload["alerts"][0]["suppressed"], "mode=off")
+        queue = self.fleet_home / "relay-queue.jsonl"
+        self.assertFalse(queue.exists() and "beat-dead" in queue.read_text(encoding="utf-8"))
+        back = self.run_fleetd("beat", "--config", "dead-only")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        dead = self.run_fleetd("beat", "--once", "--stale-seconds", "10",
+                               "--dead-seconds", "20", "--json")
+        self.assertEqual([event["kind"] for event in json.loads(dead.stdout)["alerts"]],
+                         ["beat-dead"])
+        self.assertIn("beat-dead", queue.read_text(encoding="utf-8"))
+
+    def test_config_combined_with_once_keeps_stdout_json(self):
+        """`--config` + `--once --json` must print exactly one JSON document."""
+        config = self.workspace / "state" / "fleet_watch" / "targets.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"stale_minutes": 20, "workspaces": []}), encoding="utf-8")
+        self.write_activity(offset_seconds=12)
+        run = self.run_fleetd("beat", "--config", "all", "--once", "--json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        payload = json.loads(run.stdout)          # exactly one document
+        self.assertIn("beats", payload)
+        self.assertEqual(payload["notifyMode"], "all")
+        self.assertIn("beatNotify", run.stderr)   # the confirmation is on stderr
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["beat_notify"], "all")
+
+    def test_config_without_registry_points_at_init(self):
+        config = self.workspace / "state" / "fleet_watch" / "targets.json"
+        if config.exists():
+            config.unlink()
+        run = self.run_fleetd("beat", "--config", "off")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("fleet_targets.py init", run.stdout + run.stderr)
+        self.assertNotIn("fleetd watch", run.stdout + run.stderr)
 
 
 if __name__ == "__main__":
