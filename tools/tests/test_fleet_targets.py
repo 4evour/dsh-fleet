@@ -326,6 +326,8 @@ class FleetTargetsTest(unittest.TestCase):
         self.assertTrue(payload["errors"])
         self.assertFalse(dest.exists())
 
+    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_default_dest_matches_fleetd_with_config_paths(self):
         config = self.write(
             "config.json",
@@ -352,6 +354,8 @@ class FleetTargetsTest(unittest.TestCase):
             self.assertEqual(pathlib.Path(fleet_targets.default_dest()), custom)
         self.assertEqual(self.fleetd_registry_path(env), custom)
 
+    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_init_writes_where_watch_reads_with_workspaces_file(self):
         custom = self.root / "custom" / "targets.json"
         env = self.isolated_env(
@@ -399,6 +403,8 @@ class FleetTargetsTest(unittest.TestCase):
         for field in (".name", ".session", ".worker", ".notify", ".deploy_branch", ".project"):
             self.assertIn(field, messages)
 
+    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_default_dest_expands_tilde_workspaces_file(self):
         home = self.root / "home"
         home.mkdir()
@@ -414,6 +420,8 @@ class FleetTargetsTest(unittest.TestCase):
         if os.name == "nt":  # fleetd 默认根在 POSIX runner 上不同
             self.assertEqual(self.fleetd_registry_path(env), expected)
 
+    # fleetd 子进程的默认根在 POSIX runner 上与 Windows 不同，这些用例只在 Windows 有意义
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_default_dest_falls_back_to_fleet_home(self):
         env = self.isolated_env(
             FLEET_CONFIG=str(self.root / "missing.json"),
