@@ -1,9 +1,9 @@
-window.__ModuleLoader__.load({ id: "dsh-fleet", factory: (require) => {
+window.__ModuleLoader__.load({ id: "fleetcord", factory: (require) => {
 	var module = { exports: {} }
 	var exports = module.exports
 const React = require('react');
 const h = React.createElement;
-const PLUGIN_NAME = 'dsh-fleet';
+const PLUGIN_NAME = 'fleetcord';
 const PANEL_KEY = 'fleet';
 const ROW_ID = 'fleet';
 const SELECTED_KEY = 'dsh-fleet:selected';
@@ -14,7 +14,7 @@ const ctxRef = { current: undefined };
  * a plain page refresh then the host serves client bundles from disk (refresh is
  * enough); if it does not, only a DSH restart reloads them.
  */
-const CLIENT_BUILD_TAG = 'b1244';
+const CLIENT_BUILD_TAG = 'b1245';
 const FLEET_CSS = `
 .fleet-root {
   --f-bg: oklch(0.97 0.005 260);

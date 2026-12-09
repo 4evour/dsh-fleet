@@ -27,7 +27,10 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const checkOnly = process.argv.includes('--check')
 const syncMode = process.argv.includes('--sync')
-const PLUGIN_ID = 'dsh-fleet'
+const PACKAGE_JSON = join(root, 'package.json')
+// The client module id must equal the package/bundle name, otherwise the host's
+// __ModuleLoader__ never resolves it and the panel silently never mounts.
+const PLUGIN_ID = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8').replace(/^\uFEFF/, '')).name
 
 const CLIENT_BANNER = 'window.__ModuleLoader__.load({ id: "' + PLUGIN_ID + '", factory: (require) => {\n'
 const CLIENT_TRAILER = '\n\treturn module.exports\n}\n})\n'
