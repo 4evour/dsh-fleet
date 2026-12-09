@@ -33,6 +33,14 @@ $bundles = @()
 if (Test-Path $profPkg) { $bundles = (Get-Content $profPkg -Raw -Encoding utf8 | ConvertFrom-Json).dsh.profile.bundles }
 Check 'profile bundles 含 fleetcord' ($bundles -contains 'fleetcord') ($bundles -join ',')
 
+# 2.1) 迁移残留：旧包 dsh-fleet 仍然存在时给出明确提示（属于未完成迁移，不算脚本缺陷）
+$legacyDir = Join-Path $prof 'node_modules\dsh-fleet'
+$legacyLeft = @()
+if (Test-Path $legacyDir) { $legacyLeft += 'node_modules/dsh-fleet' }
+if ($bundles -contains 'dsh-fleet') { $legacyLeft += 'profile bundles 里的 dsh-fleet' }
+if (Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'packages\dsh-fleet')) { $legacyLeft += 'packages/dsh-fleet' }
+if ($legacyLeft.Count -gt 0) { '  [WARN] 检测到旧包残留（迁移未完成）：' + ($legacyLeft -join '、') + '；请按 INSTALL.md 迁移到 fleetcord' }
+
 # 3) 客户端产物标记：期望值来自源码 CLIENT_BUILD_TAG，不写死版本号
 #    仓库根 = 本脚本所在目录（tools）的上一级；源码读不到就直接报错，不许静默跳过。
 $repoRoot = Split-Path -Parent $PSScriptRoot
