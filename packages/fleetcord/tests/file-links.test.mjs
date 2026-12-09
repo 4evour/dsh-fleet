@@ -101,8 +101,8 @@ function fakeTarget({ path, sessionId = 'session-a', inPanel = true, kind = 'anc
 }
 
 test('client bundle exports the plugin entry points', () => {
-  assert.equal(client.__id, 'dsh-fleet')
-  assert.equal(client.name, 'dsh-fleet')
+  assert.equal(client.__id, 'fleetcord')
+  assert.equal(client.name, 'fleetcord')
   assert.deepEqual(client.inject, ['slots', 'layout', 'sessions'])
   assert.equal(typeof client.apply, 'function')
   assert.equal(typeof client.__internals, 'object')
