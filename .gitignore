@@ -33,7 +33,18 @@ Thumbs.db
 .idea/
 .vscode/
 
-
 # Fleet tooling: local backups and scratch output
 *.bak-*
 tools/tests/.coverage
+
+# Local dev / test sandboxes (kept from the pre-public layout; the old
+# packages/dsh-fleet/build*/ rules are dead because that package was renamed)
+.test-home/
+.test-home-formal/
+.e2e-workspace/
+.accept-home/
+.real-accept-home/
+.dev/
+spike/
+**/.edge-profile/
+tools/browser/edge-profile/
