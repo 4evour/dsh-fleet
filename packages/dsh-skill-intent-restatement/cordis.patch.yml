@@ -1,7 +1,16 @@
-# 把一个技能目录注册进 DSH 的技能根，使它在所有会话里可用。
+# 把技能目录注册进 DSH 的技能根，使它在所有会话里可用。
 # 目标行是 skill-filesystem：config 整体替换，所以要把需要的字段都重述一遍。
+# 技能目录不再写死作者机器路径：优先用环境变量覆盖，否则从本 patch 所在位置
+# （安装后的包目录）解析 skills/。profile 侧可在更晚的 patch 层覆盖 customSkillDirs。
 - id: skill-filesystem
   config:
     includeDefaultRoots: true
-    customSkillDirs:
-      - D:\fleetcord\packages\dsh-skill-intent-restatement\skills
+    customSkillDirs: !!js |-
+      (() => {
+        const override = process.env.DSH_INTENT_RESTATEMENT_SKILL_DIR;
+        if (override) return [override];
+        if (typeof baseUrl !== "string" || !baseUrl.startsWith("file:")) return [];
+        const path = decodeURIComponent(new URL("skills", baseUrl).pathname)
+          .replace(/^\/([A-Za-z]:)/, "$1");
+        return [path];
+      })()
