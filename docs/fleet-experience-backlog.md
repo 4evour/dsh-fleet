@@ -1,6 +1,6 @@
 # Fleet 体验问题清单与落地（backlog）
 
-> 日期：2026-12-11 · 范围：`D:\fleetcord\tools\`、`D:\fleetcord\docs\`（未动业务仓库、未改 `.dsh` 配置；修复逐项 commit，不 push）
+> 日期：2026-12-11 · 范围：`<fleet-home>\tools\`、`<fleet-home>\docs\`（未动业务仓库、未改 `.dsh` 配置；修复逐项 commit，不 push）
 > 用途：把老板抱怨的三类体验问题拆成**可判定、可验证、有证据**的条目，并记录本轮已落地的硬机制。
 > 分级：**P0 = 阻断体验**（老板每天都卡在这里）／**P1 = 频繁痛**（每周撞几次）／**P2 = 打磨**。
 > 每条固定五段：现象 / 证据 / 影响 / 候选改法 / 预估改动量。带「本轮已落地」的实现附验证命令。
@@ -337,7 +337,7 @@ python tools/fleetd.py targets --titles | Select-String "^fe-563b"
 # → fe-563b  session-<redacted>…  前端 !563 第4轮 B1响应性+B2超时               exit 0
 
 # 4) 命名：不给 --title 也生成中文标题（dry-run 不产生副作用）
-python tools/fleetd.py spawn t704-probe --cwd D:\fleetcord --prompt "【任务】优化 Fleet 体验：先出问题清单`n【工作区】D:\fleetcord" --dry-run
+python tools/fleetd.py spawn t704-probe --cwd <fleet-home> --prompt "【任务】优化 Fleet 体验：先出问题清单`n【工作区】<fleet-home>" --dry-run
 # → stderr: spawn: 未给 --title，默认标题「优化 Fleet 体验：先出问题清单」（来源：任务书【任务】行）
 # → exit 0
 
@@ -396,7 +396,7 @@ python tools/aliases_gc.py --json | python -c "import json,sys; d=json.load(sys.
 # → 265 40 225（exit 2；--apply 才写）
 
 # 12) P1-2：spawn 不给 --title -> 用法错误 + 建议标题（不再静默复制别名）
-python tools/fleetd.py spawn fe-563b --cwd D:\fleetcord --prompt "【任务】前端 !563 第4轮 B1 响应性`n【工作区】D:\fleetcord" --dry-run
+python tools/fleetd.py spawn fe-563b --cwd <fleet-home> --prompt "【任务】前端 !563 第4轮 B1 响应性`n【工作区】<fleet-home>" --dry-run
 # → stderr: spawn: 缺少 --title：标题必须中文人类可读，别名 fe-563b 只作内部标识。
 #            建议：--title "前端 !563 第4轮 B1 响应性"（来源：任务书【任务】行）
 # → exit 1

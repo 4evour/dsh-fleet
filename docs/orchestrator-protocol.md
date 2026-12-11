@@ -190,13 +190,13 @@ worker 回合结束后，插件把「回执事件」注入主对话（来源标�
 
 ### 11.2 卡片只加两个可选字段
 
-- `workspace`：工作区路径或简称（`D:\fofa-frontend-v5`）。`overview` 按它分组；没填就退化为 worker 会话目录名还原。
+- `workspace`：工作区路径或简称（`<frontend-repo>`）。`overview` 按它分组；没填就退化为 worker 会话目录名还原。
 - `waiting_on`：在等谁——`user`（用户）/`dev`（dev、beta 这类非生产环境）/`prod`（生产）/`none`（不等人）。中英文都收（用户/开发/生产/无）。
 
 ```powershell
 # 等你拍板的两张卡：workspace + waiting_on=user，选项与推荐写在 note 里（不再有结构化 decision）
 python D:\dsh-fleet\tools\fleetd.py report --task T182 --status needs_decision `
-  --workspace "D:\fofa-frontend-v5" --waiting-on user `
+  --workspace "<frontend-repo>" --waiting-on user `
   --note "推荐 C（两者都做）：先脚本取证再人工复核。备选 A 人工清单 / B 纯自动化…"
 
 # 等环境的卡：dev 验收 / 生产发布

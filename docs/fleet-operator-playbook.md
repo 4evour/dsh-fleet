@@ -21,10 +21,10 @@ python tools\fleet_sidecar_guard.py --json      # verdict 应为 ok
 ## 2. 派活：`fleetd spawn`
 
 ```powershell
-python D:\fleetcord\tools\fleetd.py spawn t91 `
-  --cwd D:\fleetcord `
+python <fleet-home>\tools\fleetd.py spawn t91 `
+  --cwd <fleet-home> `
   --title "[T91] 文档校对" `
-  --prompt-file D:\fleetcord\.tmp\t91-task.md
+  --prompt-file <fleet-home>\.tmp\t91-task.md
 ```
 
 - 先把任务书写到该文件：UTF-8，≤65536 字符；短任务可用 `--prompt "回复 ok"`。
@@ -40,8 +40,8 @@ python D:\fleetcord\tools\fleetd.py spawn t91 `
 
 | 任务性质 | `--cwd` / 任务书【工作区】应写 |
 | --- | --- |
-| 改某仓库的代码 | 该仓库的**具体 worktree**，如 `D:\backend\.wt-m1`、`D:\fofa-frontend-v5\.wt-m1`；不要用上位仓 `D:\backend` / `D:\fofa-frontend-v5` 代替 |
-| 工具、文档、巡检 | 工具仓 `D:\fleetcord` |
+| 改某仓库的代码 | 该仓库的**具体 worktree**，如 `D:\backend\.wt-m1`、`<frontend-repo>\.wt-m1`；不要用上位仓 `D:\backend` / `<frontend-repo>` 代替 |
+| 工具、文档、巡检 | 工具仓 `<fleet-home>` |
 | 评审工具本身 | `D:\local-review` |
 
 硬规则（`spawn` 在写 queue / 占 alias **之前**校验）：
@@ -56,31 +56,31 @@ python D:\fleetcord\tools\fleetd.py spawn t91 `
 
 ```powershell
 # 代码任务：任务书第一行必须是同一个 worktree
-python D:\fleetcord\tools\fleetd.py spawn t901 `
+python <fleet-home>\tools\fleetd.py spawn t901 `
   --cwd D:\backend\.wt-m1 `
   --title "[T901] 示例" `
-  --prompt-file D:\fleetcord\.tmp\t901-task.md
+  --prompt-file <fleet-home>\.tmp\t901-task.md
 # 任务书里写：【工作区】`D:\backend\.wt-m1`（只允许在此工作）
 
-# 工具/文档任务：cwd 与【工作区】都写 D:\fleetcord
-python D:\fleetcord\tools\fleetd.py spawn t902 --cwd D:\fleetcord ...
+# 工具/文档任务：cwd 与【工作区】都写 <fleet-home>
+python <fleet-home>\tools\fleetd.py spawn t902 --cwd <fleet-home> ...
 ```
 
 #### 2.0.1 T368 回溯（2026-12-09，9 张卡）
 
-**结论：实际动手目录全部正确，追查未发现错分支/错目录改动。** 9 张卡的 session 初始 cwd 都是 `D:\fleetcord`，其中 5 张代码卡的实际落点是各自 worktree——今天靠 worker 按任务书正文 `cd` 兜住了；这正是要用 `--cwd-guard` 防的「未来漂移」，不是已发生的事故。分类按**实际动手目录**判定；`--cwd` 一列记录当时的 session 初始目录，它与任务书 worktree 不一致正是本任务要修的流程隐患。
+**结论：实际动手目录全部正确，追查未发现错分支/错目录改动。** 9 张卡的 session 初始 cwd 都是 `<fleet-home>`，其中 5 张代码卡的实际落点是各自 worktree——今天靠 worker 按任务书正文 `cd` 兜住了；这正是要用 `--cwd-guard` 防的「未来漂移」，不是已发生的事故。分类按**实际动手目录**判定；`--cwd` 一列记录当时的 session 初始目录，它与任务书 worktree 不一致正是本任务要修的流程隐患。
 
 | 卡 | 任务性质 | 实际动手目录 · 分支/HEAD（证据） | 当初 spawn 的 `--cwd` | 分类 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| T352 | 前端 #4050 批量删除 | `D:\fofa-frontend-v5\.wt-m1` · feature/4050-m1-basic-delete · e6861cb0 | `D:\fleetcord` | 正确 | 任务书列了两个上位仓，新规下应把前端 worktree 写在第一位 |
-| T360 | 后端证书 #3982 | `D:\backend\.wt-min` · hotfix/3982-cert-history-min · 4262f5d0b | `D:\fleetcord` | 正确 | worker 已解绑，卡片当前无 `workerSessionId` |
-| T361 | dev 造数/脚本 | `D:\fleetcord`（state\perm-design-20261207\retest\t361-src） | `D:\fleetcord` | 正确 | 工具/数据任务 |
-| T362 | 后端 #4050 验收 chart | `D:\backend\.wt-acceptance` · feature/4050-acceptance · d08ef9763 | `D:\fleetcord` | 正确 | 任务书首路径是上位仓，新规下应把 `.wt-acceptance` 写在第一位 |
-| T363 | 后端 M3 脚本/开关 | `D:\backend\.wt-m3` · feature/4050-m3-release · aa1717050 | `D:\fleetcord` | 正确 | 任务书已写 `.wt-m3` |
-| T364 | dev 验收账号 | `D:\fleetcord`（state\acceptance\4050） | `D:\fleetcord` | 正确 | 工具/数据任务 |
-| T365 | 修 fleet 未上报误报 | `D:\fleetcord`（tools/fleetd.py + tests） | `D:\fleetcord` | 正确 | 工具任务 |
-| T366 | 后端 #4050 去开关 | `D:\backend\.wt-m1` · feature/4050-m1-delete-api · 479f79900 | `D:\fleetcord` | 正确 | 任务书点名 `.wt-4050`，实际同名分支落在 `.wt-m1`；新规下 brief/cwd 必须统一 |
-| T367 | local-review 诊断 | `D:\local-review`（IMPROVEMENTS.md / evidence-t367） | `D:\fleetcord` | 正确 | 任务书没有【工作区】，属旧任务书兼容场景，新任务书应补 |
+| T352 | 前端 #4050 批量删除 | `<frontend-repo>\.wt-m1` · feature/4050-m1-basic-delete · e6861cb0 | `<fleet-home>` | 正确 | 任务书列了两个上位仓，新规下应把前端 worktree 写在第一位 |
+| T360 | 后端证书 #3982 | `D:\backend\.wt-min` · hotfix/3982-cert-history-min · 4262f5d0b | `<fleet-home>` | 正确 | worker 已解绑，卡片当前无 `workerSessionId` |
+| T361 | dev 造数/脚本 | `<fleet-home>`（state\perm-design-20261207\retest\t361-src） | `<fleet-home>` | 正确 | 工具/数据任务 |
+| T362 | 后端 #4050 验收 chart | `D:\backend\.wt-acceptance` · feature/4050-acceptance · d08ef9763 | `<fleet-home>` | 正确 | 任务书首路径是上位仓，新规下应把 `.wt-acceptance` 写在第一位 |
+| T363 | 后端 M3 脚本/开关 | `D:\backend\.wt-m3` · feature/4050-m3-release · aa1717050 | `<fleet-home>` | 正确 | 任务书已写 `.wt-m3` |
+| T364 | dev 验收账号 | `<fleet-home>`（state\acceptance\4050） | `<fleet-home>` | 正确 | 工具/数据任务 |
+| T365 | 修 fleet 未上报误报 | `<fleet-home>`（tools/fleetd.py + tests） | `<fleet-home>` | 正确 | 工具任务 |
+| T366 | 后端 #4050 去开关 | `D:\backend\.wt-m1` · feature/4050-m1-delete-api · 479f79900 | `<fleet-home>` | 正确 | 任务书点名 `.wt-4050`，实际同名分支落在 `.wt-m1`；新规下 brief/cwd 必须统一 |
+| T367 | local-review 诊断 | `D:\local-review`（IMPROVEMENTS.md / evidence-t367） | `<fleet-home>` | 正确 | 任务书没有【工作区】，属旧任务书兼容场景，新任务书应补 |
 
 「应换 worktree 却只在上位目录动手」与「worker 自建目录当工作区」两类，今天均未出现；临时/证据子目录都落在指定工作区之内。上表 HEAD 可在对应目录用 `git -C <dir> log -1 --format='%h %s'` 复核。
 
@@ -115,7 +115,7 @@ python D:\fleetcord\tools\fleetd.py spawn t902 --cwd D:\fleetcord ...
 - 证据路径：
 ```
 
-**不碰仓库的任务**：`【仓库】无`、`【本机路径】D:\fleetcord`、`【产物】state/xxx.md（只写这个文件）`。**没有第三种含糊状态。**
+**不碰仓库的任务**：`【仓库】无`、`【本机路径】<fleet-home>`、`【产物】state/xxx.md（只写这个文件）`。**没有第三种含糊状态。**
 
 **三条原则**
 

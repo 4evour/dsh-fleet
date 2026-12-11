@@ -16,7 +16,7 @@
 | ES/Doris 归并语义 | `searchHostCertFallbackClassify` / `searchHostCertReadError` / `firstErr` 归并族 | 新写一条错误归并分支，把配置错误与读源不可用混在一起 |
 | 路由开关读取 | `esHistoryRouteEnabled(ctx)`（`search_es_history_routing.go`） | 新路径直接绕过开关（今天被打回的那条） |
 
-## 前端（`D:\fofa-frontend-v5`）
+## 前端（`<frontend-repo>`）
 
 | 能力 | 现成实现 | 典型误用 |
 |---|---|---|

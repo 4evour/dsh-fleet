@@ -37,7 +37,7 @@ fleetd <──read── spawn-result.jsonl ──等日志可寻址──> regi
 
 ## 2. 文件与格式
 
-目录：`<DSH_HOME>/dsh-fleet/`（默认 `C:\Users\<user>\.dsh\dsh-fleet\`）。
+目录：`<DSH_HOME>/dsh-fleet/`（默认 `%USERPROFILE%\.dsh\dsh-fleet\`）。
 
 | 文件 | 写入方 | 读方 | 用途 |
 |---|---|---|---|
@@ -55,7 +55,7 @@ fleetd <──read── spawn-result.jsonl ──等日志可寻址──> regi
   "cwd": "D:\\dsh-fleet",
   "title": "T16 新子对话",
   "prompt": "任务书正文……",
-  "sessionId": "session-00000000-0000-4000-8000-000000000000",
+  "sessionId": "session-<uuid>",
   "createdAt": "2026-11-27T15:11:17+08:00"
 }
 ```
@@ -79,7 +79,7 @@ fleetd <──read── spawn-result.jsonl ──等日志可寻址──> regi
   "id": "spawn-20261127-151117-2018b608",
   "alias": "t16",
   "ok": true,
-  "sessionId": "session-00000000-0000-4000-8000-000000000000",
+  "sessionId": "session-<uuid>",
   "title": "T16 新子对话",
   "agentPreset": "danger-full-access",
   "requestedAt": "2026-11-27T15:11:17+08:00",
