@@ -10,7 +10,8 @@
     python tools\\requirements_backfill.py --home <dir>     # 写到指定 FLEET_HOME（演练/测试）
 
 来源：用户历次提出的 Fleet 基建要求（任务书清单 + 已落地的规范文档）。
-sourceQuote 是用户原话摘录；evidence 是「要求已落地」的可查文件，卡片号能给就给。
+sourceQuote 是用户原话摘录；evidence 是「要求已落地」的可查文件，必须是仓库内
+路径（state/ 等只存在于本机的产物一律不收，否则 clean checkout 会记录悬空证据）。
 """
 import argparse
 import json
@@ -79,7 +80,7 @@ REQUIREMENTS = [
         "requirement": "seed 口径：证书类测试复用现有 fixture——assets.jsonl 只改现有行的列、不新增行，manifest.json 不改，新场景运行期注入 + teardown",
         "card": "T136",
         "status": "landed",
-        "evidence": ["docs/mr-aicr-protocol.md", "state/docs-archive/MR-3982-r3.md"],
+        "evidence": ["docs/mr-aicr-protocol.md", "docs/fleet-operator-playbook.md"],
     },
     {
         "quote": "我没点头的不算过，只有我确认了才算确认",
@@ -93,7 +94,7 @@ REQUIREMENTS = [
         "requirement": "历史清账：旧卡按 passed/暂停/归档规则收口，运行中僵尸卡要能看见并清掉",
         "card": "T132",
         "status": "pending",
-        "evidence": ["state/docs-archive/checkpoint.md"],
+        "evidence": ["tools/fleetd.py", "docs/fleet-operator-playbook.md"],
     },
     {
         "quote": "下次直接触发aicr吧，不要等待流水线了",
@@ -106,8 +107,31 @@ REQUIREMENTS = [
 ]
 
 
+def _missing_evidence(spec) -> list:
+    root = os.path.dirname(TOOLS)
+    return [path for path in (spec.get("evidence") or [])
+            if not os.path.exists(os.path.join(root, path))]
+
+
+def validate_evidence() -> None:
+    """Fail loudly when committed backfill data points at files absent here.
+
+    Evidence must be readable from a clean checkout: machine-only paths such as
+    `state/docs-archive/...` would record dangling evidence in the ledger.
+    """
+    gaps = []
+    for spec in REQUIREMENTS:
+        missing = _missing_evidence(spec)
+        if missing:
+            gaps.append("%s → %s" % (spec["requirement"][:32], ", ".join(missing)))
+    if gaps:
+        raise fleetd.RequirementError(
+            "回填证据在仓库里不存在（不能用 state/ 等本机路径）：\n  " + "\n  ".join(gaps))
+
+
 def apply(dry_run=False):
     """把缺的条目补进当前 HOME 的台账；返回 (added, skipped)。"""
+    validate_evidence()
     doc = fleetd.decode_requirements(fleetd._read_requirements_bytes())
     existing = {" ".join(str(item.get("requirement") or "").split())
                 for item in doc.get("requirements") or []}
