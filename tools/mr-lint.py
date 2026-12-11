@@ -40,9 +40,9 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_REPOS = (
-    r"D:\backend\.wt-m1",
-    r"D:\fofa-frontend-v5\.wt-4072",
-    r"D:\fofa-frontend-v5",
+    r"D:/backend/.wt-m1",
+    r"D:/fofa-frontend-v5/.wt-4072",
+    r"D:/fofa-frontend-v5",
 )
 DEFAULT_HOST = "git.gobies.org"
 API_TIMEOUT = 25

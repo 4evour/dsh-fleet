@@ -6,12 +6,12 @@ review only looks at what changed since the previously reviewed head
 (`--since <sha>`), which is what "review the fix, not the whole MR again" means.
 
 Usage:
-    python tools/gate.py --repo D:\\backend\\.wt-m1
-    python tools/gate.py --repo D:\\backend\\.wt-m1 --full     # force a full baseline
+    python tools/gate.py --repo D://backend//.wt-m1
+    python tools/gate.py --repo D://backend//.wt-m1 --full     # force a full baseline
     python tools/gate.py --repo ... --show                    # print the recorded head
-    python tools/gate.py --install-hooks D:\\backend\\.wt-m1-v6   # pre-commit/pre-push hooks
-    python tools/gate.py install-hooks D:\\backend\\.wt-m1-v6     # same thing
-    python tools/gate.py --uninstall-hooks D:\\backend\\.wt-m1-v6
+    python tools/gate.py --install-hooks D://backend//.wt-m1-v6   # pre-commit/pre-push hooks
+    python tools/gate.py install-hooks D://backend//.wt-m1-v6     # same thing
+    python tools/gate.py --uninstall-hooks D://backend//.wt-m1-v6
 
 `--install-hooks` writes thin forwarders into the hooks directory git resolves
 via `git rev-parse --path-format=absolute --git-path hooks`, i.e. the worktree's
@@ -37,7 +37,7 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 STATE = os.path.join(ROOT, "state", "gate-diagnose", "reviewed.json")
-REVIEW = r"D:\local-review\review.py"
+REVIEW = r"D:/local-review/review.py"
 
 # --- commit/push hooks -------------------------------------------------------
 # Installed with:  python tools/gate.py --install-hooks <repo>
@@ -96,14 +96,14 @@ def powershell_host() -> str:
     found = shutil.which("pwsh")
     if found:
         return found
-    for cand in (r"C:\Program Files\PowerShell\7\pwsh.exe",
-                 r"C:\Program Files (x86)\PowerShell\7\pwsh.exe"):
+    for cand in (r"C:/Program Files\PowerShell\7\pwsh.exe",
+                 r"C:/Program Files (x86)\PowerShell\7\pwsh.exe"):
         if os.path.isfile(cand):
             return cand
     found = shutil.which("powershell")
     if found:
         return found
-    cand = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+    cand = os.path.join(os.environ.get("SystemRoot", r"C:/Windows"),
                         "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
     if os.path.isfile(cand):
         return cand

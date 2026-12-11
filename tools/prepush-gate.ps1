@@ -5,10 +5,10 @@
 
 .DESCRIPTION
     Called by the git pre-push hook installed with
-        python D:\fleetcord\tools\gate.py --install-hooks <repo>
+        python D:/fleetcord/tools/gate.py --install-hooks <repo>
 
     Runs
-        python D:\fleetcord\tools\gate.py --repo <current repo> --timeout-min 25
+        python D:/fleetcord/tools/gate.py --repo <current repo> --timeout-min 25
     and blocks the push when the review exits non-zero (2 = request_changes,
     3 = never reviewed).  The review report path is printed so the operator can
     read exactly what was rejected.

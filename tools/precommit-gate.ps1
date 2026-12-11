@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Called by the git pre-commit hook installed with
-        python D:\fleetcord\tools\gate.py --install-hooks <repo>
+        python D:/fleetcord/tools/gate.py --install-hooks <repo>
 
     Frontend repo (package.json / pnpm-lock.yaml / nuxt.config.ts):
         * eslint on the files that are actually staged
@@ -322,7 +322,7 @@ function Invoke-BackendChecks {
             $steps += 'build:timeout-vet-ok'
         }
     } elseif ($r.ExitCode -ne 0) {
-        if ($text -match 'no (non-test )?Go files' -and $text -notmatch '\.go:\d+') {
+        if ($text -match 'no (non-test )?Go files' -and $text -notmatch '\.go:/d+') {
             Write-Host "$TAG 受影响目录只有测试文件，go build 无事可做"
             $steps += 'build:only-tests'
         } else {
