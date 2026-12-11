@@ -184,8 +184,10 @@ class LeadBoundaryTests(unittest.TestCase):
         self.assertIn("x.go", detail)
 
     def test_write_into_the_fleet_workspace_is_only_soft(self):
+        # 路径必须取自当前 checkout，不能写死作者的 D:\fleetcord（P3 portability）。
+        fleet_note = pathlib.Path(fleet_lead_boundary.FLEET_ROOT) / "state" / "acceptance" / "note.md"
         kind, _label, severity, _detail = fleet_lead_boundary.classify_tool_call(
-            tool_call("write", file_path="D:\\fleetcord\\state\\acceptance\\note.md"))
+            tool_call("write", file_path=str(fleet_note)))
         self.assertEqual((kind, severity), ("exec", "soft"))
 
     def test_git_commit_counts_and_git_status_does_not(self):
