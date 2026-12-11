@@ -19,7 +19,9 @@ sys.path.insert(0, str(TOOLS))
 
 import fleetd  # noqa: E402
 
-SESSION = "session-11111111-1111-1111-1111-111111111111"
+# 合成 session id：写成非 UUID 形状，源码里不出现任何真实会话 UUID 字面量
+# （公共仓库的 sanitize 门禁把 session-<uuid> 视为内部会话标识）。
+SESSION = "session-synthetic-naming"
 
 
 class NamingTestBase(unittest.TestCase):

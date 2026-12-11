@@ -148,7 +148,7 @@ class InspectAndMainTests(unittest.TestCase):
         return directory / "session.v4.jsonl.zstd"
 
     def test_inspect_keeps_per_turn_error_classes_and_cwd(self):
-        path = self._write_session("session-aaaaaaaa-1111-2222-3333-444444444444",
+        path = self._write_session("session-synthetic-turn-errors",
                                    [REASONING_400, REASONING_400])
         info = patrol.inspect(str(path))
         self.assertEqual(info["cwd"], "D:\\backend\\.wt-m1")
@@ -158,7 +158,7 @@ class InspectAndMainTests(unittest.TestCase):
         self.assertEqual(hit["class"], "400/reasoning_content")
 
     def test_main_escalates_immediately_even_when_the_error_is_fresh(self):
-        session_id = "session-bbbbbbbb-1111-2222-3333-444444444444"
+        session_id = "session-synthetic-escalate"
         self._write_session(session_id, [REASONING_400, REASONING_400])
         self.targets.write_text(json.dumps({"be-1275": session_id}), encoding="utf-8")
         out = io.StringIO()

@@ -386,8 +386,10 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
 
     def test_notify_alias_is_enqueued_as_session_id(self):
         """The relay host only understands session ids; never enqueue "lead"."""
+        # 合成 session id：故意不写成 UUID 形状，源码里不出现任何真实会话标识。
+        lead_session = "session-synthetic-lead"
         pathlib.Path(fleetd.TARGETS_FILE).write_text(json.dumps({
-            "lead": "session-42f30fe5-5152-4c21-ac7f-03265e18e586",
+            "lead": lead_session,
         }), encoding="utf-8")
         fleetd.add_requirement(quote="用户：别名要解析", requirement="心跳别名必须落成 session id")
         fleetd.land_requirement("R01", ["docs/requirements.md"])
@@ -397,8 +399,7 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
             errors, fleetd._now_local())
         self.assertEqual(result["state"], "pushed")
         record = json.loads(self.relay_lines()[0])
-        self.assertEqual(record["sessionId"],
-                         "session-42f30fe5-5152-4c21-ac7f-03265e18e586")
+        self.assertEqual(record["sessionId"], lead_session)
         self.assertEqual(errors, [])
 
 
