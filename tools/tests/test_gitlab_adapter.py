@@ -80,6 +80,21 @@ class LatestReviewTests(unittest.TestCase):
         self.assertEqual(verdict["value"], "unknown")
         self.assertFalse(verdict["stale"])
 
+    def test_latest_old_head_review_does_not_fall_back_to_an_earlier_note(self):
+        """P1-2 回归：最新评论审的是旧 head 时，不能退回更早的当前-head 评论当结论。"""
+        current, older = "a" * 40, "b" * 40
+        verdict, returned = self._latest(current, [
+            {"id": 5, "body": review_body(verdict="通过", sha=current, blocking=0),
+             "created_at": "2026-01-01T09:00:00Z"},
+            {"id": 6, "body": review_body(verdict="打回", sha=older, blocking=2),
+             "created_at": "2026-01-01T10:00:00Z"},
+        ])
+        self.assertEqual(returned, current)
+        self.assertEqual(verdict["value"], "unknown", "旧 head 的打回不得当成当前结论")
+        self.assertTrue(verdict["stale"])
+        self.assertEqual(verdict["head_sha"], older)
+        self.assertEqual(verdict["current_head"], current)
+
 
 class ReviewEventTests(unittest.TestCase):
     def test_review_event_carries_the_reviewed_head(self):

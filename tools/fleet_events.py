@@ -61,6 +61,8 @@ def diff_facts(state: dict, facts: dict, replay: bool = False) -> list[dict]:
             "verdict": (facts.get("verdict") or {}).get("value"),
             "blocking": (facts.get("verdict") or {}).get("blocking"),
             "note_id": (facts.get("verdict") or {}).get("note_id"),
+            "verdict_head": (facts.get("verdict") or {}).get("head_sha"),
+            "verdict_stale": (facts.get("verdict") or {}).get("stale"),
             "pipeline": (facts.get("pipeline") or {}).get("status"),
             "head": head,
             "head_rel": facts.get("head_rel"),
@@ -73,12 +75,16 @@ def diff_facts(state: dict, facts: dict, replay: bool = False) -> list[dict]:
             prev = {}                                 # 回放：现状全部当事件
         if current["note_id"] is not None and current["note_id"] != prev.get("note_id"):
             verdict = facts.get("verdict") or {}
-            reviewed = str(verdict.get("head_sha") or "")
+            reviewed = str(current.get("verdict_head") or "")[:8] or "-"
+            reviewed_raw = str(verdict.get("head_sha") or "")
             # 评审结论只能算在它实际审查的那个 head 上；旧 head 的结论不得压到新提交。
-            stale = bool(reviewed) and bool(head) and not head.startswith(reviewed[:8]) and not reviewed.startswith(head[:8])
+            stale = (bool(reviewed_raw) and bool(head)
+                     and not head.startswith(reviewed_raw[:8])
+                     and not reviewed_raw.startswith(head[:8]))
             events.append(_event(obj, "review", prev.get("verdict"), verdict.get("value"), head,
-                                 f"note {verdict.get('note_id')} 阻塞{verdict.get('blocking')} 建议{verdict.get('suggestions')}"
-                                 + (f"（评审覆盖旧 head {reviewed[:8]}，当前 head 未评审）" if stale else "")))
+                                 f"note {verdict.get('note_id')} 阻塞{verdict.get('blocking')} "
+                                 f"建议{verdict.get('suggestions')} · 评审 head {reviewed}"
+                                 + (f"（评审覆盖旧 head {reviewed_raw[:8]}，当前 head 未评审）" if stale else "")))
         if current["pipeline"] is not None and current["pipeline"] != prev.get("pipeline"):
             failed = (facts.get("pipeline") or {}).get("failed") or []
             detail = "、".join(str(j.get("name")) for j in failed) or "无失败 job"

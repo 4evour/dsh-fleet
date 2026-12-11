@@ -183,16 +183,55 @@ def parse_review_note(note: dict) -> dict | None:
     }
 
 
+def _norm_sha(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def _same_sha(left, right) -> bool:
+    """Compare a review note's (possibly short) SHA with the MR head."""
+    a, b = _norm_sha(left), _norm_sha(right)
+    if len(a) < 7 or len(b) < 7:
+        return False
+    return a == b or b.startswith(a) or a.startswith(b)
+
+
 def latest_review(project: str, iid: str, token: str, base: str) -> tuple[dict, str]:
+    """Latest review note, but ONLY when it reviewed the current MR head.
+
+    A note without a SHA, or one whose SHA is an older head, must not be
+    reported as the current verdict: it would freeze a new head on an old
+    approval/rejection. Those cases return `unknown` with `stale=True`.
+    """
     mr = fetch_mr(token, base, project, iid)
-    head = mr.get("sha") or (mr.get("diff_refs") or {}).get("head_sha") or ""
+    head = _norm_sha(mr.get("sha") or (mr.get("diff_refs") or {}).get("head_sha") or "")
     reviews = [r for r in (parse_review_note(n) for n in fetch_notes(token, base, project, iid)) if r]
-    latest = reviews[-1] if reviews else None
-    verdict = {"value": "unknown", "blocking": 0, "suggestions": 0, "note_id": None, "at": None}
-    if latest:
-        verdict = {"value": latest["verdict"], "blocking": latest["blocking"],
-                   "suggestions": latest["suggestions"], "note_id": latest["note_id"], "at": latest["created_at"],
-                   "head_sha": latest.get("head_sha")}
+    verdict = {
+        "value": "unknown", "blocking": 0, "suggestions": 0, "note_id": None,
+        "at": None, "head_sha": "", "current_head": head, "stale": False,
+        "reason": "no review note",
+    }
+    if not reviews:
+        return verdict, head
+    latest = reviews[-1]
+    reviewed_head = _norm_sha(latest.get("head_sha"))
+    if not reviewed_head or not _same_sha(reviewed_head, head):
+        verdict.update({
+            "stale": True,
+            "head_sha": reviewed_head,
+            "reason": ("review note has no SHA" if not reviewed_head
+                       else "latest review is for another commit"),
+        })
+        return verdict, head
+    verdict.update({
+        "value": latest["verdict"],
+        "blocking": latest["blocking"],
+        "suggestions": latest["suggestions"],
+        "note_id": latest["note_id"],
+        "at": latest["created_at"],
+        "head_sha": head,
+        "stale": False,
+        "reason": "",
+    })
     return verdict, head
 
 
@@ -264,10 +303,22 @@ def head_relation(repo: str | None, remote_head: str, expected_branch: str | Non
     _c, branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if expected_branch and branch and branch != expected_branch:
         return {"local_head": local, "head_rel": "offbranch", "local_branch": branch}
+    if not remote_head:
+        return {"local_head": local, "head_rel": "unknown", "local_branch": branch,
+                "error": "remote head is empty"}
     if local == remote_head:
         return {"local_head": local, "head_rel": "same", "local_branch": branch}
+    # A head that was never fetched cannot be compared: `merge-base --is-ancestor`
+    # would exit 128 (missing object), which must not be read as "diverged".
+    exists, _detail = _git(repo, "cat-file", "-e", "%s^{commit}" % remote_head)
+    if exists != 0:
+        return {"local_head": local, "head_rel": "unknown", "local_branch": branch,
+                "error": "remote head %s is not fetched" % str(remote_head)[:8]}
     remote_in_local, _ = _git(repo, "merge-base", "--is-ancestor", remote_head, local)
     local_in_remote, _ = _git(repo, "merge-base", "--is-ancestor", local, remote_head)
+    if remote_in_local not in (0, 1) or local_in_remote not in (0, 1):
+        return {"local_head": local, "head_rel": "unknown", "local_branch": branch,
+                "error": "git merge-base failed (%s/%s)" % (remote_in_local, local_in_remote)}
     relation = "ahead" if remote_in_local == 0 else ("behind" if local_in_remote == 0 else "diverged")
     return {"local_head": local, "head_rel": relation, "local_branch": branch}
 
