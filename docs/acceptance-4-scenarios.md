@@ -51,7 +51,7 @@
 
 ## 状态（2026-11-24 20:05，真实模型隔离验收）
 
-真实模型链路：隔离 home（`.accept-home`，web profile + agent-team bundle，插件与 HEAD 构建同步）通过本机 codex 网关配置里的 relay（`10.10.10.204:3000`，`deepseek-flash`）实跑；密钥只在进程环境变量里，未落文件/未打印。这不是 Desktop 进程，但模型、agent-team、工具链路都是真的。
+真实模型链路：隔离 home（`.accept-home`，web profile + agent-team bundle，插件与 HEAD 构建同步）通过本机 codex 网关配置里的 relay（`<relay-host>:3000`，`deepseek-flash`）实跑；密钥只在进程环境变量里，未落文件/未打印。这不是 Desktop 进程，但模型、agent-team、工具链路都是真的。
 
 | 场景 | 结果 | 证据 |
 |---|---|---|
