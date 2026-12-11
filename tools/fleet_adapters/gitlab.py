@@ -7,7 +7,8 @@
 token 解析优先级（固定）：
   1. 环境变量 `GITLAB_TOKEN`
   2. `%USERPROFILE%\\.dsh\\config-vault\\gitlab-token.txt`
-  3. 任一仓库 `remote.origin.url` 里的 `oauth2:<token>@`
+  3. 环境变量 `FLEET_GITLAB_REPOS` 列出的仓库 `remote.origin.url` 里的 `oauth2:<token>@`
+     （多个仓库用 `os.pathsep` 分隔；默认空，不扫描任何本机业务仓）
 token 只在内存里用，绝不打印。
 
 facts schema：
@@ -33,7 +34,9 @@ from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = "https://git.gobies.org"
-DEFAULT_REPOS = [r"D:\backend\backend", r"D:\fofa-frontend-v5"]
+# 不在代码里写死作者机器的业务仓路径：需要从 remote 里取 token 时显式配置。
+DEFAULT_REPOS = [item.strip() for item in
+                 os.environ.get("FLEET_GITLAB_REPOS", "").split(os.pathsep) if item.strip()]
 TOKEN_FILE = Path(os.path.expanduser("~")) / ".dsh" / "config-vault" / "gitlab-token.txt"
 TIMEOUT_SEC = 30
 TRACE_MATCH = re.compile(r"ERROR|FAIL|exit status|覆盖率|coverage")
@@ -110,7 +113,7 @@ def resolve_token(base_url: str | None = None, repos: list[str] | None = None) -
             continue
         _SECRETS.append(secret)
         return secret, base_url or remote_base or DEFAULT_BASE_URL, f"remote origin of {repo}"
-    raise AdapterError("没有可用 token（GITLAB_TOKEN / config-vault 文件 / 带 oauth2 的 remote）")
+    raise AdapterError("没有可用 token（GITLAB_TOKEN / config-vault 文件 / FLEET_GITLAB_REPOS 中带 oauth2 的 remote）")
 
 
 # --------------------------------------------------------------------------- #

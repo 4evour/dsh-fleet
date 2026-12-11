@@ -1,11 +1,14 @@
 import base64
 import json
+import os
 import re
 import urllib.request
 
-cfg = open(r'C:\Users\yichuancheng\.codex\config.toml', encoding='utf-8').read()
+# 探针不写死作者机器的配置路径和内网地址：两者都由环境变量提供。
+cfg_path = os.environ.get("CODEX_CONFIG") or os.path.expanduser(r"~\.codex\config.toml")
+cfg = open(cfg_path, encoding='utf-8').read()
 tok = re.search(r'experimental_bearer_token\s*=\s*"([^"]+)"', cfg).group(1)
-base = 'http://10.10.10.204:3000'
+base = os.environ.get("DSH_PROBE_BASE", "http://127.0.0.1:3000")
 
 png = base64.b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
