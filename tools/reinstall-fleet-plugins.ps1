@@ -1,4 +1,4 @@
-# 重启前后一键装回 Fleet 插件（fleetcord 面板 + novel-reader 阅读器）
+﻿# 重启前后一键装回 Fleet 插件（fleetcord 面板 + novel-reader 阅读器）
 # 使用前提：**DSH 已完全退出**（托盘也退），且 desktop profile 已被 DSH 初始化过一次。
 # 用法：右键「使用 PowerShell 运行」，或在终端执行 powershell -File <本文件>
 $ErrorActionPreference = 'Continue'
