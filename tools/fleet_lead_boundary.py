@@ -353,34 +353,43 @@ def scan(path: str, alias: str = "", tail: int = 12) -> dict:
 
 
 def verdict_of(result: dict, max_exec: int) -> str:
-    if result["exec"]["hard"] > max_exec:
+    exec_stats = result.get("exec") or {}
+    if int(exec_stats.get("hard") or 0) > max_exec:
         return "violation"
     return "clean"
 
 
 def format_line(result: dict, max_exec: int) -> str:
     name = result["alias"] or result["session"]
+    exec_stats = result.get("exec") or {}
+    delegate_stats = result.get("delegate") or {}
     if verdict_of(result, max_exec) == "violation":
         return ("【需处理】lead 越界：%s 出现 %d 次硬执行动作（改代码/改库/仓库写操作），"
                 "派活信号 %d 次 · 建议动作：这类活应 spawn/send 给 worker，lead 只留验收"
-                % (name, result["exec"]["hard"], result["delegate"]["total"]))
+                % (name, int(exec_stats.get("hard") or 0), int(delegate_stats.get("total") or 0)))
     return ("lead 边界：%s 未发现硬执行动作（派活信号 %d 次；记录类写入 %d 次，不计越界）"
-            % (name, result["delegate"]["total"], result["exec"]["soft"]))
+            % (name, int(delegate_stats.get("total") or 0), int(exec_stats.get("soft") or 0)))
 
 
 def format_report(results, max_exec: int, tail: int) -> list:
     lines = []
     for result in results:
         lines.append(format_line(result, max_exec))
-        kinds = ", ".join("%s×%d" % (k, v) for k, v in sorted(result["exec"]["byKind"].items()))
-        if kinds:
+        exec_stats = result.get("exec") or {}
+        delegate_stats = result.get("delegate") or {}
+        kinds = ", ".join("%s×%d" % (k, v)
+                          for k, v in sorted((exec_stats.get("byKind") or {}).items()))
+        if exec_stats.get("total"):
             lines.append("  执行明细：%s（硬 %d / 软 %d）"
-                         % (kinds, result["exec"]["hard"], result["exec"]["soft"]))
-            for item in result["exec"]["items"]:
+                         % (kinds, int(exec_stats.get("hard") or 0),
+                            int(exec_stats.get("soft") or 0)))
+            for item in exec_stats.get("items") or []:
                 lines.append("    %s  [硬] %s" % (item["time"], item["detail"]))
-        delegate = ", ".join("%s×%d" % (k, v) for k, v in sorted(result["delegate"]["byKind"].items()))
+        delegate = ", ".join("%s×%d" % (k, v)
+                             for k, v in sorted((delegate_stats.get("byKind") or {}).items()))
         if delegate:
-            lines.append("  派活信号：%s（共 %d 次）" % (delegate, result["delegate"]["total"]))
+            lines.append("  派活信号：%s（共 %d 次）"
+                         % (delegate, int(delegate_stats.get("total") or 0)))
     return lines
 
 
@@ -414,14 +423,13 @@ def main(argv=None) -> int:
         return 2
 
     results, violations, readable = [], 0, False
+    skipped = []
     for alias, session_id in picked.items():
         path = find_session_file(session_id)
         if not path:
-            results.append({"alias": alias, "session": session_id, "path": None,
-                            "events": 0, "toolCalls": 0,
-                            "exec": {"total": 0, "byKind": {}, "items": []},
-                            "delegate": {"total": 0, "byKind": {}},
-                            "verdict": "unknown"})
+            # A stale alias with no session log is common after cleanup: report
+            # it as skipped, never crash the patrol on a missing exec shape.
+            skipped.append(alias)
             continue
         readable = True
         result = scan(path, alias=alias, tail=args.tail)
@@ -432,10 +440,13 @@ def main(argv=None) -> int:
 
     if args.json:
         print(json.dumps({"ok": not violations, "maxExec": args.max_exec,
-                          "results": results}, ensure_ascii=False, indent=2))
+                          "results": results, "skipped": len(skipped),
+                          "skippedAliases": skipped}, ensure_ascii=False, indent=2))
     else:
         for line in format_report(results, args.max_exec, args.tail):
             print(line)
+        if skipped:
+            print("跳过 %d 个缺失会话日志：%s" % (len(skipped), ", ".join(sorted(skipped))))
     if not readable:
         print("no readable session log for %s" % ", ".join(sorted(picked)), file=sys.stderr)
         return 2
