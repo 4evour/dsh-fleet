@@ -160,7 +160,7 @@
 ## 5. 重启恢复：任务表 / 会话状态在哪、插件怎么读
 
 - 会话持久化（只读观察，未改）：`%USERPROFILE%\.dsh\sessions\<编码后的工作区路径>\session-<uuid>\session.v4.jsonl.zstd`
-  实测命令：`Get-ChildItem %USERPROFILE%\.dsh\sessions\--D-plannotator--` → `session-bb7ca6da-…`、`session-e66cd244-…`、`f88b0978-…`；会话目录内单文件 `session.v4.jsonl.zstd`（386,761 B）。
+  实测命令：`Get-ChildItem $env:USERPROFILE\.dsh\sessions\--D-plannotator--` → `session-bb7ca6da-…`、`session-e66cd244-…`、`f88b0978-…`；会话目录内单文件 `session.v4.jsonl.zstd`（386,761 B）。
   **目录本身已按工作区 cwd 分组**——正是需求里「按工作区文件夹分组」的天然数据源。
 - 其它状态（只读）：`%USERPROFILE%\.dsh\storages\` 下有 `workspace.json`、`schedule.json`、`cost-meter\ledger.json`、`session_projcache\`（宿主服务各自持久化 JSON 的位置）。
 - 插件如何读（推荐，不碰文件）：
