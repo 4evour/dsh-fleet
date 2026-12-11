@@ -1,7 +1,9 @@
 import json
+import os
 import subprocess
 
-body = open(r'D:\fofa-manager\docs\issue3844-comment-final-20261126.md', encoding='utf-8').read()
+body = open(os.environ.get("COMMENT_MD", "docs/issue3844-comment-final-20261126.md"),
+            encoding='utf-8').read()
 cmd = [
     'glab', 'api', '--hostname', 'git.gobies.org',
     'projects/893/issues/3844/notes', '--method', 'POST',

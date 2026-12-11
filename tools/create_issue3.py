@@ -1,8 +1,9 @@
 import io
 import json
+import os
 import subprocess
 
-path = r'D:\fofa-manager\docs\new-issues-draft-3-20261126.md'
+path = os.environ.get("ISSUE_DRAFT", "docs/new-issues-draft-3-20261126.md")
 s = io.open(path, encoding='utf-8').read()
 start = s.index('## 单 3：')
 end = s.index('---\n\n## 建单前置') if '---\n\n## 建单前置' in s else len(s)
@@ -17,7 +18,8 @@ cmd = [
     '--field', 'title=' + title,
     '--field', 'description=' + desc,
 ]
-out = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', cwd=r'D:\backend\backend')
+out = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                     cwd=os.environ.get("REPO_ROOT", "."))
 print('rc=', out.returncode)
 print(out.stderr[:400])
 try:

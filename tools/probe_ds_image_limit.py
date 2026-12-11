@@ -1,12 +1,14 @@
 import base64
 import json
+import os
+import pathlib
 import re
 import subprocess
 import urllib.request
 
-cfg = open(r'C:\Users\yichuancheng\.codex\config.toml', encoding='utf-8').read()
+cfg = (pathlib.Path.home() / '.codex' / 'config.toml').read_text(encoding='utf-8')
 tok = re.search(r'experimental_bearer_token\s*=\s*"([^"]+)"', cfg).group(1)
-base = 'http://10.10.10.204:3000'
+base = os.environ.get('RELAY_BASE', 'http://127.0.0.1:3000')
 
 png = base64.b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='

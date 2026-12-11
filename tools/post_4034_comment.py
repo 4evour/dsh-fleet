@@ -1,8 +1,9 @@
 import json
+import os
 import re
 import subprocess
 
-path = r'D:\fofa-manager\docs\issue4034-comment-draft-20261126.md'
+path = os.environ.get("COMMENT_MD", "docs/issue4034-comment-draft-20261126.md")
 text = open(path, encoding='utf-8').read()
 
 # 删除发布时不应出现的本地证据索引段（含 HTML 注释标记）
@@ -11,8 +12,8 @@ idx = text.find(marker)
 if idx != -1:
     text = text[:idx].rstrip() + '\n'
 
-# 兜底：去掉任何本地绝对路径
-text = re.sub(r'D:\\[^\s`）)]+', '（已归档）', text)
+# 兜底：去掉任何本地绝对路径（任意盘符，不写死某一个）
+text = re.sub(r'[A-Za-z]:\\[^\s`）)]+', '（已归档）', text)
 
 body = text
 cmd = [

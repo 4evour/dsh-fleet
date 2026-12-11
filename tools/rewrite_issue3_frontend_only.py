@@ -1,6 +1,7 @@
 import io
+import os
 
-p = r'D:\fofa-manager\docs\new-issues-draft-3-20261126.md'
+p = os.environ.get("ISSUE_DRAFT", "docs/new-issues-draft-3-20261126.md")
 s = io.open(p, encoding='utf-8').read()
 start = s.index('## 单 3：')
 end = s.index('---\n\n## 建单前置') if '---\n\n## 建单前置' in s else len(s)
