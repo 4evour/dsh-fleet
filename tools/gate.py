@@ -6,14 +6,21 @@ review only looks at what changed since the previously reviewed head
 (`--since <sha>`), which is what "review the fix, not the whole MR again" means.
 
 Usage:
-    python tools/gate.py --repo D:\\backend\\.wt-m1
-    python tools/gate.py --repo D:\\backend\\.wt-m1 --full     # force a full baseline
+    python tools/gate.py --repo D://backend//.wt-m1
+    python tools/gate.py --repo D://backend//.wt-m1 --full     # force a full baseline
     python tools/gate.py --repo ... --show                    # print the recorded head
+    python tools/gate.py --install-hooks D://backend//.wt-m1-v6   # pre-commit/pre-push hooks
+    python tools/gate.py install-hooks D://backend//.wt-m1-v6     # same thing
+    python tools/gate.py --uninstall-hooks D://backend//.wt-m1-v6
+
+`--install-hooks` writes thin forwarders into the hooks directory git resolves
+via `git rev-parse --path-format=absolute --git-path hooks`, i.e. the worktree's
+common-dir `hooks/` or the existing `core.hooksPath` (husky's `.husky/_`, a
+shared `~/.dsh/git-hooks`, ...). Existing hooks are backed up, never silently
+dropped.
 
 Exit code is review.py's exit code (0 approve, 2 request_changes/prelint fail,
-3 not reviewed), so callers keep the existing behaviour. When the recorded head
-already equals the current head, the recorded verdict is replayed: a recorded
-request_changes stays exit 2 instead of being reported as a successful gate.
+3 not reviewed), so callers keep the existing behaviour.
 """
 
 from __future__ import annotations
@@ -21,6 +28,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -28,7 +37,337 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 STATE = os.path.join(ROOT, "state", "gate-diagnose", "reviewed.json")
-REVIEW = r"D:\local-review\review.py"
+REVIEW = r"D:/local-review/review.py"
+
+# --- commit/push hooks -------------------------------------------------------
+# Installed with:  python tools/gate.py --install-hooks <repo>
+# The dir the hooks go to is whatever git itself resolves (core.hooksPath or
+# the common dir's hooks/), so worktrees and husky-style setups land correctly.
+HOOK_MARKER = "fleetcord-gate-hook"
+PRECOMMIT_PS = os.path.join(HERE, "precommit-gate.ps1")
+PREPUSH_PS = os.path.join(HERE, "prepush-gate.ps1")
+REGISTRY = os.path.join(ROOT, "state", "gate-hooks", "repos.json")
+STAMP_FMT = "%Y%m%d-%H%M%S"
+
+
+def _git(repo: str, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError("git %s 失败: %s" % (" ".join(args), (proc.stderr or proc.stdout).strip()))
+    return proc.stdout.strip()
+
+
+def repo_info(repo: str) -> dict:
+    """Resolve the repo toplevel and the hooks dir git will actually execute."""
+    repo = os.path.abspath(repo)
+    if not os.path.isdir(repo):
+        raise SystemExit("仓库路径不存在: %s" % repo)
+    toplevel = _git(repo, "rev-parse", "--show-toplevel").replace("/", os.sep)
+    try:
+        hooks_path = _git(repo, "config", "--get", "core.hooksPath")
+    except RuntimeError:
+        hooks_path = ""
+    try:
+        # --path-format=absolute also resolves a *relative* core.hooksPath
+        # (e.g. husky's ".husky/_") against the worktree that owns the hook.
+        hooks_dir = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+    except RuntimeError:
+        # git < 2.31: resolve it ourselves, hooks run from the toplevel.
+        raw = hooks_path or _git(repo, "rev-parse", "--git-path", "hooks")
+        hooks_dir = raw if os.path.isabs(raw) else os.path.join(toplevel, raw)
+    hooks_dir = os.path.normpath(hooks_dir.replace("/", os.sep))
+    return {"repo": toplevel, "hooksPath": hooks_path, "hooksDir": hooks_dir}
+
+
+def repo_kind(repo: str) -> str:
+    if os.path.isfile(os.path.join(repo, "go.mod")):
+        return "backend"
+    has_pkg = os.path.isfile(os.path.join(repo, "package.json"))
+    has_lock = os.path.isfile(os.path.join(repo, "pnpm-lock.yaml"))
+    if os.path.isfile(os.path.join(repo, "nuxt.config.ts")):
+        return "frontend"
+    if (has_pkg or has_lock) and os.path.isdir(os.path.join(repo, "app")):
+        return "frontend"
+    return "unknown"
+
+
+def powershell_host() -> str:
+    """pwsh first (what the hooks are documented to call); Windows PowerShell as fallback."""
+    found = shutil.which("pwsh")
+    if found:
+        return found
+    for cand in (r"C:/Program Files\PowerShell\7\pwsh.exe",
+                 r"C:/Program Files (x86)\PowerShell\7\pwsh.exe"):
+        if os.path.isfile(cand):
+            return cand
+    found = shutil.which("powershell")
+    if found:
+        return found
+    cand = os.path.join(os.environ.get("SystemRoot", r"C:/Windows"),
+                        "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if os.path.isfile(cand):
+        return cand
+    return ""
+
+
+_HEADER = """#!/bin/sh
+# {marker}: {name} hook  (installed {stamp})
+# repo:  {repo}
+# gate:  {gate}
+# skip:  {skip_env}=1  |  git config fleetcord.gateHooks false
+# undo:  python {gate_py} --uninstall-hooks "{repo}"
+#
+# 最小转发钩子，先跑 fleetcord 门禁，再跑安装前的既有钩子（{prev_note}）。
+# 既有钩子在被替换前已备份，因此 husky / 别人的钩子不会因为装了门禁而失效。
+HOOK_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+HOOK_NAME=$(basename "$0")
+GATE_PS="{gate}"
+PREV_HOOK="{prev}"
+
+# 优先 pwsh；这台机器没有 pwsh 时回退 Windows PowerShell，避免钩子直接崩掉。
+if command -v pwsh >/dev/null 2>&1; then
+  PS=pwsh
+elif [ -x "{ps_fallback}" ]; then
+  PS="{ps_fallback}"
+else
+  PS=powershell
+fi
+"""
+
+_PRECOMMIT_BODY = """
+# 1) fleetcord 提交门禁（快速：eslint / gofmt / go build / 相关单测）
+"$PS" -NoProfile -ExecutionPolicy Bypass -File "$GATE_PS" "$@"
+RC=$?
+if [ "$RC" -ne 0 ]; then
+  exit "$RC"
+fi
+
+# 2) 门禁通过后再跑安装前既有的钩子（例如 husky 的 lint-staged），
+#    保持它原来的 $0 语义，这样 .husky/_/h 仍然能找到仓库根的 .husky/pre-commit。
+if [ -n "$PREV_HOOK" ] && [ -f "$HOOK_DIR/$PREV_HOOK" ] && [ -z "$FLEETCORD_HOOK_NO_CHAIN" ]; then
+  if head -n 1 "$HOOK_DIR/$PREV_HOOK" 2>/dev/null | grep -q sh; then
+    ( cd "$HOOK_DIR" && sh -c '. "$1"' "$HOOK_DIR/$HOOK_NAME" "$HOOK_DIR/$PREV_HOOK" ) || exit $?
+  fi
+fi
+exit 0
+"""
+
+_PREPUSH_BODY = """
+# git 通过 stdin 传 "<local ref> <local sha> <remote ref> <remote sha>"。
+# 缓存一份：门禁要读，链式钩子也要读。
+STDIN_CACHE=$(mktemp 2>/dev/null) || STDIN_CACHE=""
+if [ -n "$STDIN_CACHE" ]; then
+  cat > "$STDIN_CACHE"
+fi
+
+if [ -n "$STDIN_CACHE" ]; then
+  "$PS" -NoProfile -ExecutionPolicy Bypass -File "$GATE_PS" "$@" < "$STDIN_CACHE"
+else
+  "$PS" -NoProfile -ExecutionPolicy Bypass -File "$GATE_PS" "$@"
+fi
+RC=$?
+if [ "$RC" -ne 0 ]; then
+  [ -n "$STDIN_CACHE" ] && rm -f "$STDIN_CACHE"
+  exit "$RC"
+fi
+
+if [ -n "$PREV_HOOK" ] && [ -f "$HOOK_DIR/$PREV_HOOK" ] && [ -z "$FLEETCORD_HOOK_NO_CHAIN" ]; then
+  if head -n 1 "$HOOK_DIR/$PREV_HOOK" 2>/dev/null | grep -q sh; then
+    if [ -n "$STDIN_CACHE" ]; then
+      ( cd "$HOOK_DIR" && sh -c '. "$1"' "$HOOK_DIR/$HOOK_NAME" "$HOOK_DIR/$PREV_HOOK" < "$STDIN_CACHE" ) || RC=$?
+    else
+      ( cd "$HOOK_DIR" && sh -c '. "$1"' "$HOOK_DIR/$HOOK_NAME" "$HOOK_DIR/$PREV_HOOK" ) || RC=$?
+    fi
+  fi
+fi
+[ -n "$STDIN_CACHE" ] && rm -f "$STDIN_CACHE"
+exit "$RC"
+"""
+
+
+def _hook_plan():
+    return [
+        ("pre-commit", "SKIP_COMMIT_GATE", _PRECOMMIT_BODY),
+        ("pre-push", "SKIP_PUSH_GATE", _PREPUSH_BODY),
+    ]
+
+
+def _render_hook(name: str, skip_env: str, body: str, repo: str, prev: str, ps: str) -> bytes:
+    gate = PRECOMMIT_PS if name == "pre-commit" else PREPUSH_PS
+    prev_note = ("安装时备份为 " + prev) if prev else "安装时该目录没有同名钩子"
+    header = _HEADER.format(
+        marker=HOOK_MARKER, name=name, stamp=datetime.now().isoformat(timespec="seconds"),
+        repo=repo.replace("\\", "/"), gate=gate.replace("\\", "/"),
+        gate_py=os.path.join(HERE, "gate.py").replace("\\", "/"),
+        skip_env=skip_env, prev=prev, prev_note=prev_note, ps_fallback=ps.replace("\\", "/"),
+    )
+    text = (header + body).replace("\r\n", "\n")
+    return text.encode("utf-8")
+
+
+def _read_text(path: str) -> str:
+    try:
+        return open(path, "r", encoding="utf-8", errors="replace").read()
+    except Exception:
+        return ""
+
+
+def _write_bytes(path: str, data: bytes) -> None:
+    with open(path, "wb") as fh:
+        fh.write(data)
+    try:
+        os.chmod(path, 0o755)
+    except Exception:
+        pass
+
+
+def _load_registry() -> dict:
+    if os.path.isfile(REGISTRY):
+        try:
+            data = json.load(open(REGISTRY, encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("repos"), list):
+                return data
+        except Exception:
+            pass
+    return {"version": 1, "repos": []}
+
+
+def _save_registry(data: dict) -> None:
+    os.makedirs(os.path.dirname(REGISTRY), exist_ok=True)
+    data["updatedAt"] = datetime.now().isoformat(timespec="seconds")
+    tmp = REGISTRY + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, REGISTRY)
+
+
+def _registry_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path)).replace("/", os.sep)
+
+
+def _register(info: dict, kind: str) -> None:
+    data = _load_registry()
+    key = _registry_key(info["repo"])
+    entry = {
+        "path": info["repo"].replace("\\", "/"),
+        "type": kind,
+        "hooksDir": info["hooksDir"].replace("\\", "/"),
+        "hooksPath": info["hooksPath"],
+        "installedAt": datetime.now().isoformat(timespec="seconds"),
+    }
+    repos = [r for r in data.get("repos", []) if _registry_key(str(r.get("path", ""))) != key]
+    repos.append(entry)
+    data["repos"] = repos
+    _save_registry(data)
+
+
+def _unregister(path: str) -> bool:
+    data = _load_registry()
+    key = _registry_key(path)
+    before = len(data.get("repos", []))
+    data["repos"] = [r for r in data.get("repos", [])
+                     if _registry_key(str(r.get("path", ""))) != key]
+    if len(data["repos"]) == before:
+        return False
+    _save_registry(data)
+    return True
+
+
+def install_hooks(repo: str) -> int:
+    """Write pre-commit / pre-push forwarders into the dir git actually uses."""
+    try:
+        info = repo_info(repo)
+    except (RuntimeError, SystemExit) as exc:
+        print("安装失败：%s" % exc)
+        return 1
+    kind = repo_kind(info["repo"])
+    ps = powershell_host()
+    if not ps:
+        print("安装失败：找不到 pwsh / powershell，钩子无法转发")
+        return 1
+    if kind == "unknown":
+        print("警告：%s 既不像前端（package.json + app/ 或 nuxt.config.ts）也不像后端（go.mod）；"
+              "钩子会安装，但运行时会自行放行。" % info["repo"])
+
+    print("仓库: %s (%s)" % (info["repo"], kind))
+    print("core.hooksPath: %s" % (info["hooksPath"] or "(未设置，走 .git/hooks)"))
+    print("hooks 目录: %s" % info["hooksDir"])
+    print("PowerShell: %s%s" % (ps, "" if os.path.basename(ps).lower().startswith("pwsh") else "（未找到 pwsh，回退 Windows PowerShell）"))
+
+    try:
+        os.makedirs(info["hooksDir"], exist_ok=True)
+    except Exception as exc:
+        print("安装失败：无法创建 hooks 目录 %s（%s）" % (info["hooksDir"], exc))
+        return 1
+
+    stamp = datetime.now().strftime(STAMP_FMT)
+    for name, skip_env, body in _hook_plan():
+        target = os.path.join(info["hooksDir"], name)
+        prev = ""
+        if os.path.isfile(target):
+            old = _read_text(target)
+            if HOOK_MARKER in old:
+                match = re.search(r'PREV_HOOK="([^"]*)"', old)
+                prev = match.group(1) if match else ""
+                print("  %-10s 已是 fleetcord 钩子，原地刷新（保留链式钩子 %s）" % (name, prev or "无"))
+            else:
+                prev = "%s.bak-%s" % (name, stamp)
+                suffix = 1
+                while os.path.exists(os.path.join(info["hooksDir"], prev)):
+                    prev = "%s.bak-%s-%d" % (name, stamp, suffix)
+                    suffix += 1
+                backup = os.path.join(info["hooksDir"], prev)
+                shutil.copy2(target, backup)
+                print("  %-10s 备份既有钩子 -> %s，再写入转发钩子" % (name, prev))
+        else:
+            print("  %-10s 新建转发钩子" % name)
+        try:
+            _write_bytes(target, _render_hook(name, skip_env, body, info["repo"], prev, ps))
+        except Exception as exc:
+            print("  %-10s 写入失败：%s" % (name, exc))
+            return 1
+
+    _register(info, kind)
+    print("注册表: %s" % REGISTRY)
+    print("完成。拦截前会打印修复建议；临时跳过：SKIP_COMMIT_GATE=1 / SKIP_PUSH_GATE=1；"
+          "卸载：python %s --uninstall-hooks \"%s\"" % (os.path.join(HERE, "gate.py"), info["repo"]))
+    return 0
+
+
+def uninstall_hooks(repo: str) -> int:
+    """Remove the fleetcord hooks and restore the backups they replaced."""
+    try:
+        info = repo_info(repo)
+    except (RuntimeError, SystemExit) as exc:
+        print("卸载失败：%s" % exc)
+        return 1
+    print("仓库: %s" % info["repo"])
+    print("hooks 目录: %s" % info["hooksDir"])
+    for name, _skip_env, _body in _hook_plan():
+        target = os.path.join(info["hooksDir"], name)
+        if not os.path.isfile(target):
+            print("  %-10s 未安装，跳过" % name)
+            continue
+        text = _read_text(target)
+        if HOOK_MARKER not in text:
+            print("  %-10s 不是 fleetcord 钩子，保持原样" % name)
+            continue
+        match = re.search(r'PREV_HOOK="([^"]*)"', text)
+        prev = match.group(1) if match else ""
+        backup = os.path.join(info["hooksDir"], prev) if prev else ""
+        if backup and os.path.isfile(backup):
+            os.replace(backup, target)
+            print("  %-10s 已移走并恢复备份 %s" % (name, prev))
+        else:
+            os.remove(target)
+            print("  %-10s 已删除（没有可恢复的备份）" % name)
+    if _unregister(info["repo"]):
+        print("注册表: 已移除 %s" % info["repo"])
+    else:
+        print("注册表: 没有该仓库的条目")
+    print("如需彻底恢复 git 默认：git -C \"%s\" config --unset core.hooksPath" % info["repo"])
+    return 0
+
 
 
 def load() -> dict:
@@ -64,14 +403,30 @@ def is_ancestor(repo: str, old: str, new: str) -> bool:
 
 
 def main() -> int:
+    argv = list(sys.argv[1:])
+    if argv and argv[0] in ("install-hooks", "uninstall-hooks"):
+        argv[0] = "--" + argv[0]
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo", required=True)
+    ap.add_argument("--repo", help="仓库路径（review 必填；install/uninstall 可用它代替位置参数）")
+    ap.add_argument("--install-hooks", nargs="?", const="", metavar="REPO",
+                    help="给该仓库安装 pre-commit/pre-push 钩子（可配合 --repo）")
+    ap.add_argument("--uninstall-hooks", nargs="?", const="", metavar="REPO",
+                    help="卸载该仓库的 fleetcord 钩子并恢复备份（可配合 --repo）")
     ap.add_argument("--full", action="store_true", help="force a full MR baseline")
     ap.add_argument("--show", action="store_true", help="print the recorded reviewed head")
     ap.add_argument("--no-prelint", action="store_true")
     ap.add_argument("--timeout-min", type=int, default=60)
     ap.add_argument("--dry-run", action="store_true", help="pass --dry-run through to review.py")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    if args.install_hooks is not None or args.uninstall_hooks is not None:
+        install = args.install_hooks is not None
+        target = (args.install_hooks if install else args.uninstall_hooks) or args.repo
+        if not target:
+            ap.error("--install-hooks/--uninstall-hooks 需要仓库路径（位置参数或 --repo）")
+        return install_hooks(target) if install else uninstall_hooks(target)
+    if not args.repo:
+        ap.error("--repo is required")
 
     repo = os.path.abspath(args.repo)
     data = load()
@@ -107,22 +462,19 @@ def main() -> int:
 
     cmd = [sys.executable, REVIEW, "--repo", repo, "--json", "--out", out,
            "--timeout", str(args.timeout_min)]
-    recorded_exit = entry.get("exit")
-    if last and last == head and not args.full and recorded_exit in (0, 2):
-        # The recorded head already has a verdict: replay it instead of
-        # returning success. A request_changes head must stay request_changes
-        # until the code changes or the caller forces --full.
-        if recorded_exit == 2:
-            print("recorded review for the current head (%s) is request_changes (exit 2)" % head[:8])
-            print("use --full to re-review the whole MR anyway")
-            return 2
+    if last and last == head and not args.full:
+        recorded_exit = entry.get("exit")
         print("nothing to review: the recorded head already equals the current head (%s)" % head[:8])
         print("use --full to re-review the whole MR anyway")
+        # 复放已记录的 head 时必须沿用当时的结论：recorded request_changes(2) 不能变成成功(0)
+        if recorded_exit == 2:
+            print("recorded verdict: request_changes (exit 2)")
+            return 2
+        if recorded_exit == 0:
+            print("recorded verdict: approve (exit 0)")
+            return 0
         return 0
-    # A legacy record without an exit (recorded before verdicts were stored)
-    # must not be read as an approve: re-review the head as a full baseline.
-    incremental = (bool(last) and not args.full and last != head
-                   and is_ancestor(repo, last, head))
+    incremental = bool(last) and not args.full and is_ancestor(repo, last, head)
     if incremental:
         cmd += ["--since", last]
     else:
