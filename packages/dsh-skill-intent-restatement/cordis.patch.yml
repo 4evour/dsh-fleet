@@ -1,7 +1,8 @@
 # 把技能目录注册进 DSH 的技能根，使它在所有会话里可用。
 # 目标行是 skill-filesystem：config 整体替换，所以要把需要的字段都重述一遍。
-# 技能目录不再写死作者机器路径：优先用环境变量覆盖，否则从本 patch 所在位置
-# （安装后的包目录）解析 skills/。profile 侧可在更晚的 patch 层覆盖 customSkillDirs。
+# 技能目录不再写死作者机器路径：优先用环境变量覆盖；否则按 profile 安装位置
+# 和本 patch 所在位置解析 skills/（不存在的 root 会被 provider 跳过）。
+# profile 侧可在更晚的 patch 层覆盖 customSkillDirs。
 - id: skill-filesystem
   config:
     includeDefaultRoots: true
@@ -9,8 +10,17 @@
       (() => {
         const override = process.env.DSH_INTENT_RESTATEMENT_SKILL_DIR;
         if (override) return [override];
-        if (typeof baseUrl !== "string" || !baseUrl.startsWith("file:")) return [];
-        const path = decodeURIComponent(new URL("skills", baseUrl).pathname)
-          .replace(/^\/([A-Za-z]:)/, "$1");
-        return [path];
+        const candidates = [];
+        const profile = process.env.DSH_PROFILE_DIR;
+        if (profile) {
+          candidates.push(profile + "/node_modules/dsh-skill-intent-restatement/skills");
+        }
+        if (typeof baseUrl === "string" && baseUrl.startsWith("file:")) {
+          for (const relative of ["skills", "node_modules/dsh-skill-intent-restatement/skills"]) {
+            const path = decodeURIComponent(new URL(relative, baseUrl).pathname)
+              .replace(/^\/([A-Za-z]:)/, "$1");
+            candidates.push(path);
+          }
+        }
+        return candidates;
       })()
