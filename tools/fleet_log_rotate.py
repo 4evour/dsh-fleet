@@ -27,7 +27,7 @@ import sys
 from datetime import datetime
 
 HOME = os.environ.get("FLEET_HOME") or os.path.join(
-    os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"), "fleetcord")
+    os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"), "dsh-fleet")
 STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state", "ux-audit")
 
 MANAGED = {

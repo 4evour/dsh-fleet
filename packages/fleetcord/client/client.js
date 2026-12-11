@@ -14,7 +14,7 @@ const ctxRef = { current: undefined };
  * a plain page refresh then the host serves client bundles from disk (refresh is
  * enough); if it does not, only a DSH restart reloads them.
  */
-const CLIENT_BUILD_TAG = 'b1245';
+const CLIENT_BUILD_TAG = 'b1248';
 const FLEET_CSS = `
 .fleet-root {
   --f-bg: oklch(0.97 0.005 260);
@@ -91,6 +91,8 @@ const FLEET_CSS = `
 .fleet-filter { flex: 1; padding: 4px 0; text-align: center; font-size: 11px; border: 0; border-radius: 7px; color: var(--f-muted-fg); background: transparent; cursor: pointer; }
 .fleet-filter:hover { background: var(--f-muted); }
 .fleet-filter[data-on="true"] { background: var(--f-card); color: var(--f-fg); box-shadow: inset 0 0 0 1px var(--f-border); }
+/* 翻页按钮在首屏/末页/首章/末章置灰：边界必须一眼可见，而不是点了没反应。 */
+.fleet-filter:disabled, .fleet-filter:disabled:hover { opacity: .35; cursor: default; background: transparent; }
 .fleet-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 2px 8px 12px; }
 .fleet-group-title { display: flex; align-items: center; gap: 6px; margin: 12px 4px 6px; font-size: 10px; letter-spacing: .4px; text-transform: uppercase; color: var(--f-muted-fg); }
 .fleet-group-title .path { font-family: "Geist Mono", Consolas, monospace; text-transform: none; letter-spacing: 0; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -137,18 +139,10 @@ const FLEET_CSS = `
 .fleet-native { flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .fleet-right { box-shadow: inset 1px 0 0 var(--f-border); background: var(--f-bg-tasks); }
 .fleet-right-tabs { display: flex; gap: 4px; flex: none; }
-.fleet-novel { display: flex; flex-direction: column; gap: 8px; padding: 16px 22px 24px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
-.fleet-novel-nav { display: flex; align-items: center; gap: 8px; }
-.fleet-novel-pos { font-size: 13px; color: var(--f-muted-fg); flex: 1; text-align: center; }
-.fleet-novel-title { font-size: 16px; font-weight: 650; line-height: 1.6; padding: 2px 2px 0; }
-.fleet-novel-body { font-size: 15.5px; line-height: 2.05; letter-spacing: 0.2px; padding: 0 2px; }
-.fleet-novel-body p { margin: 0 0 14px; text-indent: 2em; }
-.fleet-novel-filter { width: 100%; box-sizing: border-box; padding: 8px 10px; font-size: 14px; border-radius: 8px; border: 1px solid var(--f-border); background: var(--f-bg); color: inherit; }
-.fleet-novel > * { flex: 0 0 auto; }
-.fleet-novel-list { display: flex; flex-direction: column; gap: 4px; }\n.fleet-novel-list > * { flex: none; }
-.fleet-novel-item { text-align: left; padding: 8px 10px; font-size: 14px; line-height: 1.5; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fleet-novel-item:hover { background: color-mix(in oklab, var(--f-muted-fg) 12%, transparent); }
-.fleet-novel-item[data-on="true"] { background: color-mix(in oklab, var(--f-accent, #4f7cff) 18%, transparent); font-weight: 650; }
+/* 小说正文已移出 Fleet：由独立插件 @local/novel-reader 在宿主右侧栏渲染。
+   Fleet 只留一个入口按钮和一行提示，本文件不再有阅读器布局、分页或滚轮样式。 */
+.fleet-reader-hint { flex: none; padding: 6px 12px; border-top: 1px solid var(--f-border); font-size: 10.5px; color: var(--f-warning); cursor: pointer; }
+.fleet-reader-hint:hover { background: color-mix(in oklab, var(--f-warning) 8%, transparent); }
 .fleet-right-head { display: flex; align-items: center; gap: 8px; padding: 0 12px; }
 .fleet-right-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fleet-right-meta { flex: none; padding: 5px 12px; font-size: 10px; color: var(--f-muted-fg); border-bottom: 1px solid var(--f-border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1053,6 +1047,163 @@ function optionalService(ctx, name) {
 function sidebarRightService(ctx) {
     return optionalService(ctx, 'sidebarRight');
 }
+/** The standalone reader registers this sidebar-right tab kind. */
+const READER_TAB_KIND = 'novelReader';
+/** How long the Conversation may take to mint a rightbar surface after we select it. */
+const READER_SURFACE_TIMEOUT_MS = 2500;
+/** Read the session the host right sidebar is drawing; '' when it draws none. */
+function mountedSidebarSession(sidebarRight) {
+    if (sidebarRight === undefined)
+        return '';
+    const mounted = sidebarRight.mounted;
+    if (mounted !== undefined && typeof mounted.getSnapshot === 'function') {
+        try {
+            const value = mounted.getSnapshot();
+            if (typeof value === 'string' && value !== '')
+                return value;
+        }
+        catch {
+            /* an unreadable store means the same thing as no surface */
+        }
+    }
+    try {
+        if (typeof sidebarRight.screen === 'function') {
+            const screen = sidebarRight.screen();
+            if (screen === null || screen === undefined || screen.surface === undefined)
+                return '';
+            return typeof screen.sessionId === 'string' ? screen.sessionId : '';
+        }
+    }
+    catch {
+        return '';
+    }
+    return '';
+}
+/**
+ * Wait until the host mints a rightbar session surface. The host publishes that
+ * as the `mounted` store, so subscribing to it is enough: no polling, and the
+ * promise settles exactly when `openTab` would stop refusing.
+ */
+function waitForSidebarSurface(sidebarRight, timeoutMs) {
+    if (mountedSidebarSession(sidebarRight) !== '')
+        return Promise.resolve(true);
+    const mounted = sidebarRight.mounted;
+    if (mounted === undefined || typeof mounted.subscribe !== 'function')
+        return Promise.resolve(false);
+    return new Promise((resolve) => {
+        let settled = false;
+        let unsubscribe;
+        let timer;
+        const finish = (ready) => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer !== undefined)
+                clearTimeout(timer);
+            if (unsubscribe !== undefined) {
+                try {
+                    unsubscribe();
+                }
+                catch { /* the host already released the store */ }
+            }
+            resolve(ready);
+        };
+        timer = setTimeout(() => finish(mountedSidebarSession(sidebarRight) !== ''), Math.max(0, timeoutMs));
+        try {
+            unsubscribe = mounted.subscribe(() => { if (mountedSidebarSession(sidebarRight) !== '')
+                finish(true); });
+        }
+        catch {
+            unsubscribe = undefined;
+        }
+        if (mountedSidebarSession(sidebarRight) !== '')
+            finish(true);
+    });
+}
+/** Ask the host for the reader tab once: opened, a missing tab type, or another refusal. */
+function openReaderTab(sidebarRight) {
+    try {
+        sidebarRight.openTab?.(READER_TAB_KIND);
+    }
+    catch (error) {
+        // The host names the exact failure: an unregistered kind means the reader's
+        // client half never reached this page, which no retry on our side can fix.
+        return /no tab type is registered/.test(error instanceof Error ? error.message : String(error))
+            ? 'missing-type'
+            : 'refused';
+    }
+    // `openTab` already reveals the column; this only fixes a collapsed one.
+    try {
+        if (typeof sidebarRight.isExpanded === 'function' && sidebarRight.isExpanded() === false) {
+            sidebarRight.toggleExpanded?.();
+        }
+    }
+    catch {
+        /* the tab is open; expansion is best effort */
+    }
+    return 'opened';
+}
+/**
+ * Retry while the host commits the seat. The `mounted` value and the adopted
+ * store the host's `openTab` acts through are minted at slightly different
+ * moments (the store exists only after the seat's first commit), so the first
+ * attempt right after selecting the Conversation can still be refused.
+ */
+async function openReaderTabRetry(sidebarRight, timeoutMs) {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    for (;;) {
+        const result = openReaderTab(sidebarRight);
+        if (result !== 'refused' || Date.now() >= deadline)
+            return result;
+        await new Promise((resolve) => { setTimeout(resolve, 40); });
+    }
+}
+/**
+ * Open the standalone reader in the host right sidebar.
+ *
+ * The host mounts a rightbar session surface only while the Conversation is the
+ * selected main panel (`usePanelInfo(info => info.activePanelId === null)`), so
+ * Fleet's own global panel must hand the screen back first:
+ * `selectPanel(null)` selects the Conversation without changing the Session,
+ * then the surface is awaited before the tab is asked for. Nothing is embedded
+ * in Fleet: the text stays the standalone plugin's.
+ */
+async function openNovelReader(ctx, options = {}) {
+    const sidebarRight = sidebarRightService(ctx);
+    if (sidebarRight === undefined || typeof sidebarRight.openTab !== 'function') {
+        return { opened: false, message: '阅读器插件未就绪（@local/novel-reader）：重启 DSH 后重试' };
+    }
+    const direct = openReaderTab(sidebarRight);
+    if (direct === 'opened')
+        return { opened: true, message: '已在右侧栏打开「阅读」' };
+    if (direct === 'missing-type') {
+        return { opened: false, message: '阅读器客户端未加载（@local/novel-reader）：重启 DSH 后重试' };
+    }
+    const layout = optionalService(ctx, 'layout');
+    if (layout === undefined || typeof layout.selectPanel !== 'function') {
+        return { opened: false, message: '右侧栏没有会话基面：请先回到对话页再点 📖' };
+    }
+    try {
+        layout.selectPanel(null);
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { opened: false, message: '切回对话失败：' + message };
+    }
+    const ready = await waitForSidebarSurface(sidebarRight, options.timeoutMs ?? READER_SURFACE_TIMEOUT_MS);
+    if (!ready) {
+        return { opened: false, message: '右侧栏没有拿到会话基面：宿主还没渲染右栏，请再点一次 📖' };
+    }
+    const second = await openReaderTabRetry(sidebarRight, options.timeoutMs ?? READER_SURFACE_TIMEOUT_MS);
+    if (second === 'opened')
+        return { opened: true, message: '已切回对话并在右侧栏打开「阅读」' };
+    return {
+        opened: false,
+        message: second === 'missing-type'
+            ? '阅读器客户端未加载（@local/novel-reader）：重启 DSH 后重试'
+            : '右侧栏拒绝打开「阅读」',
+    };
+}
 /**
  * Whether the host right sidebar currently owns a mounted surface for this
  * session. Fleet is a main panel, so the host clears its on-screen session and
@@ -1890,16 +2041,9 @@ function FleetPanel(props) {
     const [pendingItems, setPendingItems] = React.useState([]);
     const [selected, setSelected] = React.useState(pickInitialSelection() ?? props.sessionId);
     const [detailOpen, setDetailOpen] = React.useState(false);
-    // 右栏两个页签：任务详情 / 小说阅读（小说不依赖任何会话选择）
-    const [rightTab, setRightTab] = React.useState((() => {
-        try {
-            return localStorage.getItem('fleet.right.tab') === 'novel' ? 'novel' : 'detail';
-        }
-        catch {
-            return 'detail';
-        }
-    })());
-    const rightOpen = detailOpen || rightTab === 'novel';
+    // 右栏只显示任务/会话详情；小说正文由独立阅读器插件在宿主右侧栏渲染。
+    const [readerNotice, setReaderNotice] = React.useState('');
+    const rightOpen = detailOpen;
     // 宿主给主面板的高度可能不是定值（外层 flex/auto 高度），height:100% 会失效导致内部无法滚动。
     // 这里按最近的“有高度”的祖先显式钉住根节点像素高度，并在窗口尺寸变化时重算。
     const rootRef = React.useRef(null);
@@ -2279,11 +2423,14 @@ function FleetPanel(props) {
         catch { /* private mode */ }
     };
     const closeDetail = () => { setDetailOpen(false); };
-    const persistRightTab = (tab) => {
-        try {
-            localStorage.setItem('fleet.right.tab', tab);
-        }
-        catch { /* private mode */ }
+    const openReader = () => {
+        // The click may switch the main panel back to the Conversation and then wait
+        // for the host to mint the rightbar surface, so the result is asynchronous.
+        void openNovelReader(ctxRef.current).then((result) => {
+            if (result.opened)
+                return;
+            setReaderNotice(result.message);
+        });
     };
     const openTask = (task) => {
         // worker 绑定优先；没有绑定时回退汇报人会话（老汇报缺「会话」字段，或绑定被
@@ -2474,13 +2621,20 @@ function FleetPanel(props) {
                 h('span', { key: 'v', className: 'f-count', title: '客户端构建标记：刷新后数字变了说明刷新即可加载新客户端' }, CLIENT_BUILD_TAG),
                 h('span', { key: 'n', className: 'f-count' }, String(view === 'tasks' ? allVisible : visibleSessions.length)),
                 h('button', {
-                    key: 'novel', type: 'button', className: 'fleet-filter',
-                    title: '打开小说阅读（右侧栏）',
-                    onClick: () => { setRightTab('novel'); persistRightTab('novel'); setDetailOpen(true); },
+                    key: 'reader', type: 'button', className: 'fleet-filter',
+                    title: '在右侧栏打开阅读（独立插件 @local/novel-reader）',
+                    onClick: openReader,
                 }, '📖'),
                 h('span', { key: 's', className: 'f-spacer' }),
                 h('span', { key: 'r', className: 'f-count', title: '运行中 / 待确认' }, running + ' 跑 · ' + pending + ' 等'),
             ]),
+            readerNotice !== ''
+                ? h('div', {
+                    key: 'reader-hint', className: 'fleet-reader-hint', role: 'status',
+                    title: '点击关闭提示',
+                    onClick: () => setReaderNotice(''),
+                }, readerNotice)
+                : null,
             h('div', { key: 'seg', className: 'fleet-seg' }, [
                 h('button', { key: 'tasks', type: 'button', className: 'fleet-filter', 'data-on': view === 'tasks' ? 'true' : 'false', onClick: () => setView('tasks') }, '任务 ' + String(allVisible)),
                 h('button', { key: 'sessions', type: 'button', className: 'fleet-filter', 'data-on': view === 'sessions' ? 'true' : 'false', onClick: () => setView('sessions') }, '会话 ' + String(visibleSessions.length)),
@@ -2583,215 +2737,19 @@ function FleetPanel(props) {
                 h('div', { key: 'head', className: 'fleet-right-head' }, [
                     h('div', { key: 'tabs', className: 'fleet-right-tabs' }, [
                         h('button', {
-                            key: 'd', type: 'button', className: 'fleet-filter',
-                            'data-on': rightTab === 'detail' ? 'true' : 'false',
-                            onClick: () => { setRightTab('detail'); persistRightTab('detail'); setDetailOpen(true); },
+                            key: 'd', type: 'button', className: 'fleet-filter', 'data-on': 'true',
+                            onClick: () => setDetailOpen(true),
                         }, '详情'),
-                        h('button', {
-                            key: 'n', type: 'button', className: 'fleet-filter',
-                            'data-on': rightTab === 'novel' ? 'true' : 'false',
-                            onClick: () => { setRightTab('novel'); persistRightTab('novel'); setDetailOpen(true); },
-                        }, '小说'),
                     ]),
-                    rightTab === 'detail'
-                        ? h('span', { key: 'dot', className: 'fleet-dot', 'data-state': selectedState })
-                        : null,
-                    rightTab === 'detail'
-                        ? h('span', { key: 'title', className: 'fleet-right-title', title: selected ?? '' }, selectedTitle)
-                        : h('span', { key: 'title', className: 'fleet-right-title' }, '小说阅读'),
+                    h('span', { key: 'dot', className: 'fleet-dot', 'data-state': selectedState }),
+                    h('span', { key: 'title', className: 'fleet-right-title', title: selected ?? '' }, selectedTitle),
                     h('button', { key: 'close', type: 'button', className: 'fleet-close', title: '收起', onClick: closeDetail }, '\u00D7'),
                 ]),
-                rightTab === 'detail'
-                    ? h('div', { key: 'meta', className: 'fleet-right-meta', title: selectedSession?.cwd ?? '' }, (selectedSession?.cwd ?? '') + (selected === undefined ? '' : ' · ' + selected))
-                    : null,
-                h('div', { key: 'body', className: 'fleet-right-body' }, rightTab === 'novel' ? h(NovelPane) : renderDetail()),
+                h('div', { key: 'meta', className: 'fleet-right-meta', title: selectedSession?.cwd ?? '' }, (selectedSession?.cwd ?? '') + (selected === undefined ? '' : ' · ' + selected)),
+                h('div', { key: 'body', className: 'fleet-right-body' }, renderDetail()),
             ])
             : null,
         preview !== null ? h(PreviewDrawer, { key: 'preview', preview, onClose: () => { closeFleetPreview(); setPreview(null); } }) : null,
-    ]);
-}
-/** 右侧栏小说阅读：从宿主 /novel-reader/data 拉取 .nvl（记录用 \u0001 分隔，首行为章节名）。 */
-function NovelPane() {
-    const PAGE_CHARS = 900;
-    const [book, setBook] = React.useState({ loading: true, error: '', chapters: [] });
-    const [mode, setMode] = React.useState('body');
-    const [filter, setFilter] = React.useState('');
-    const [tocPage, setTocPage] = React.useState(0);
-    const [bodyPage, setBodyPage] = React.useState(0);
-    const [idx, setIdx] = React.useState(() => {
-        try {
-            const v = Number(localStorage.getItem('fleet.novel.idx') || '0');
-            return Number.isFinite(v) ? v : 0;
-        }
-        catch {
-            return 0;
-        }
-    });
-    React.useEffect(() => {
-        let cancelled = false;
-        fetch('/novel-reader/data')
-            .then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + String(r.status)))))
-            .then((text) => {
-            if (cancelled)
-                return;
-            const chapters = text.split('\u0001').filter((rec) => rec.trim() !== '').map((rec) => {
-                const clean = rec.replace(/^\n+/, '');
-                const nl = clean.indexOf('\n');
-                const rawTitle = (nl < 0 ? clean : clean.slice(0, nl)).trim();
-                const t = rawTitle.replace(/^\s*\d+\s*[\t ]+/, '').trim() || rawTitle;
-                const body = nl < 0 ? '' : clean.slice(nl + 1).replace(/\n+$/, '');
-                return { t, p: body.split('\n').filter((x) => x.trim() !== '') };
-            });
-            setBook({ loading: false, error: '', chapters });
-        })
-            .catch((e) => { if (!cancelled)
-            setBook({ loading: false, error: String((e && e.message) || e), chapters: [] }); });
-        return () => { cancelled = true; };
-    }, []);
-    const total = book.chapters.length;
-    const cur = total > 0 ? Math.min(Math.max(idx, 0), total - 1) : 0;
-    const chapter = total > 0 ? book.chapters[cur] : { t: '', p: [] };
-    // 正文按字数切屏：不依赖滚动，长章节也能一屏屏读
-    const screens = [];
-    {
-        let buf = [];
-        let size = 0;
-        for (const para of chapter.p) {
-            if (size > 0 && size + para.length > PAGE_CHARS) {
-                screens.push(buf);
-                buf = [];
-                size = 0;
-            }
-            buf.push(para);
-            size += para.length;
-        }
-        if (buf.length > 0)
-            screens.push(buf);
-    }
-    const screensTotal = Math.max(1, screens.length);
-    const screen = Math.min(bodyPage, screensTotal - 1);
-    const goChapter = (next) => {
-        const clamped = Math.min(Math.max(next, 0), Math.max(total - 1, 0));
-        setIdx(clamped);
-        setBodyPage(0);
-        try {
-            localStorage.setItem('fleet.novel.idx', String(clamped));
-        }
-        catch { /* private mode */ }
-    };
-    // 页内翻页：到本章边界就停住（不自动跨章），跨章只能点「上章 / 下章」
-    const step = (dir) => {
-        const next = screen + dir;
-        if (next < 0 || next >= screensTotal)
-            return;
-        setBodyPage(next);
-    };
-    // 滚轮节流：触控板一次滑动会连发几十个 wheel 事件，必须合并成一次翻页
-    // 滚轮：一次滑动 = 一次翻页。翻页后进入冷却期，冷却期内的所有 wheel 一律丢弃，
-    // 否则触控板一次滑动（几十个事件）会连翻几十页。
-    const wheelRef = React.useRef({ blockedUntil: 0, acc: 0 });
-    const onWheel = (e) => {
-        const dy = Number(e?.deltaY || 0);
-        if (dy === 0)
-            return;
-        e.preventDefault?.();
-        const w = wheelRef.current;
-        const now = Date.now();
-        if (now < w.blockedUntil)
-            return;
-        w.acc += dy;
-        if (Math.abs(w.acc) < 120)
-            return;
-        const dir = w.acc > 0 ? 1 : -1;
-        w.acc = 0;
-        w.blockedUntil = now + 650;
-        step(dir);
-    };
-    React.useEffect(() => {
-        const onKey = (e) => {
-            if (mode !== 'body')
-                return;
-            const tag = String((e?.target && e.target.tagName) || '').toLowerCase();
-            if (tag === 'input' || tag === 'textarea')
-                return;
-            const key = String(e?.key || '');
-            if (key === 'ArrowLeft' || key === 'PageUp') {
-                step(-1);
-                e.preventDefault?.();
-            }
-            else if (key === 'ArrowRight' || key === 'PageDown') {
-                step(1);
-                e.preventDefault?.();
-            }
-        };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [mode, cur, screen, screensTotal, total]);
-    if (book.loading)
-        return h('div', { className: 'fleet-warn' }, '正在读取小说…');
-    if (book.error !== '')
-        return h('div', { className: 'fleet-warn' }, '读取失败：' + book.error);
-    if (total === 0)
-        return h('div', { className: 'fleet-warn' }, '没有可显示的章节');
-    const keyword = filter.trim().toLowerCase();
-    const listed = book.chapters.map((c, i) => ({ i, t: c.t }))
-        .filter((x) => keyword === '' || x.t.toLowerCase().indexOf(keyword) >= 0);
-    const head = h('div', { key: 'nav', className: 'fleet-novel-nav' }, [
-        h('button', {
-            key: 'toc', type: 'button', className: 'fleet-filter',
-            'data-on': mode === 'toc' ? 'true' : 'false',
-            onClick: () => setMode(mode === 'toc' ? 'body' : 'toc'),
-        }, '目录'),
-        mode === 'body'
-            ? h('button', { key: 'prev', type: 'button', className: 'fleet-filter', title: '上一页 / 上一章（←）', onClick: () => step(-1) }, '‹ 上页')
-            : null,
-        h('span', { key: 'pos', className: 'fleet-novel-pos' }, mode === 'toc'
-            ? String(cur + 1) + '/' + String(total)
-            : String(cur + 1) + '/' + String(total) + ' · ' + String(screen + 1) + '/' + String(screensTotal)),
-        mode === 'body'
-            ? h('button', { key: 'next', type: 'button', className: 'fleet-filter', title: '下一页（→）', onClick: () => step(1) }, '下页 ›')
-            : null,
-        mode === 'body'
-            ? h('button', { key: 'prevch', type: 'button', className: 'fleet-filter', title: '上一章', onClick: () => goChapter(cur - 1) }, '上章')
-            : null,
-        mode === 'body'
-            ? h('button', { key: 'nextch', type: 'button', className: 'fleet-filter', title: '下一章', onClick: () => goChapter(cur + 1) }, '下章')
-            : null,
-    ]);
-    if (mode === 'toc') {
-        const PAGE = 80;
-        const pages = Math.max(1, Math.ceil(listed.length / PAGE));
-        const page = Math.min(tocPage, pages - 1);
-        const slice = listed.slice(page * PAGE, page * PAGE + PAGE);
-        return h('div', { className: 'fleet-novel' }, [
-            head,
-            h('input', {
-                key: 'filter', className: 'fleet-novel-filter', type: 'search',
-                placeholder: '筛选章节（如 破庙 / 第12章）', value: filter,
-                onInput: (e) => { setFilter(String(e?.target?.value ?? '')); setTocPage(0); },
-            }),
-            h('div', { key: 'pager', className: 'fleet-novel-nav' }, [
-                h('button', { key: 'pp', type: 'button', className: 'fleet-filter', onClick: () => setTocPage(Math.max(0, page - 1)) }, '‹ 页'),
-                h('span', { key: 'pi', className: 'fleet-novel-pos' }, '第 ' + String(page + 1) + '/' + String(pages) + ' 页 · 共 ' + String(listed.length) + ' 章'),
-                h('button', { key: 'pn', type: 'button', className: 'fleet-filter', onClick: () => setTocPage(Math.min(pages - 1, page + 1)) }, '页 ›'),
-            ]),
-            h('div', { key: 'list', className: 'fleet-novel-list' }, slice.length === 0
-                ? [h('div', { key: 'empty', className: 'fleet-warn' }, '没有匹配的章节')]
-                : slice.map((x) => h('button', {
-                    key: 'c' + String(x.i), type: 'button', className: 'fleet-novel-item',
-                    'data-on': x.i === cur ? 'true' : 'false',
-                    title: x.t,
-                    onClick: () => { goChapter(x.i); setMode('body'); },
-                }, String(x.i + 1) + '. ' + x.t))),
-        ]);
-    }
-    return h('div', { className: 'fleet-novel' }, [
-        head,
-        h('div', { key: 't', className: 'fleet-novel-title' }, chapter.t),
-        h('div', {
-            key: 'c', className: 'fleet-novel-body',
-            onWheel: onWheel,
-        }, (screens[screen] || []).map((line, i) => h('p', { key: i }, line))),
     ]);
 }
 function apply(ctx) {
@@ -2864,6 +2822,11 @@ exports.__internals = {
     closeFleetPreview,
     hasSidebarSurface,
     sidebarRightService,
+    openNovelReader,
+    mountedSidebarSession,
+    waitForSidebarSurface,
+    openReaderTab,
+    openReaderTabRetry,
     fileLinkClick,
     installFileLinkFallback,
     clickFilePath,
@@ -2875,6 +2838,8 @@ exports.__internals = {
     renderMarkdown,
     inlineMarkdown,
     safeHref,
+    CLIENT_BUILD_TAG,
+    FLEET_CSS,
 };
 	return module.exports
 }

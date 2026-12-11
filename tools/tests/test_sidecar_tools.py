@@ -31,7 +31,7 @@ class SidecarToolTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = pathlib.Path(self._tmp.name)
-        self.fleet_home = self.root / "fleetcord"
+        self.fleet_home = self.root / "dsh-fleet"
         self.fleet_home.mkdir()
         self.sessions = self.root / "sessions"
         self.log = self.sessions / "--ws--" / "session-1" / "session.v4.jsonl.zstd"

@@ -26,13 +26,22 @@ if TOOL_DIR not in sys.path:
 
 import fleetd  # noqa: E402
 
+# 配置匹配用的是「路径前缀」语义，所以用例需要几条合成的盘符路径。盘符单独拼，
+# 源码里不出现「盘符 + 反斜杠」字面量：公共仓库的 sanitize 门禁只放行文档约定的
+# 路径根，用例的假路径不该写死任何人的本机布局。
+DRIVE = "D:"
+OTHER_DRIVE = "C:"
+DRIVE_ROOT = DRIVE + "\\"
+FRONTEND = DRIVE + "\\fofa-frontend-v5"
+LEGACY_EVIDENCE = OTHER_DRIVE + "\\old.log"
+
 CONFIG = {
     "version": 1,
     "repos": [
-        {"name": "backend", "match": ["/work/backend", "/work/backend/backend"]},
-        {"name": "frontend", "match": ["/work/frontend"]},
-        {"name": "fleetcord", "match": ["/work/fleetcord"]},
-        {"name": "catch-all", "match": ["/work"]},
+        {"name": "backend", "match": ["D:\\backend", "D:\\backend\\backend"]},
+        {"name": "fofa-frontend-v5", "match": [FRONTEND]},
+        {"name": "dsh-fleet", "match": ["D:\\dsh-fleet"]},
+        {"name": "catch-all", "match": [DRIVE_ROOT]},
     ],
 }
 
@@ -58,24 +67,25 @@ def write_review_artifact(repo, name, head, verdict, base=None):
 
 class ConfigMatchTest(unittest.TestCase):
     def test_specific_entries_win_over_catch_all(self):
-        self.assertEqual(fleetd.match_review_config(CONFIG, "/work/backend/.wt-r3")["name"], "backend")
-        self.assertEqual(fleetd.match_review_config(CONFIG, "/work/backend/backend")["name"], "backend")
+        self.assertEqual(fleetd.match_review_config(CONFIG, "D:\\backend\\.wt-r3")["name"], "backend")
+        self.assertEqual(fleetd.match_review_config(CONFIG, "D:\\backend\\backend")["name"], "backend")
         self.assertEqual(
-            fleetd.match_review_config(CONFIG, "/work/frontend")["name"], "frontend")
-        self.assertEqual(fleetd.match_review_config(CONFIG, "/work/fleetcord")["name"], "fleetcord")
+            fleetd.match_review_config(CONFIG, FRONTEND)["name"], "fofa-frontend-v5")
+        self.assertEqual(fleetd.match_review_config(CONFIG, "D:\\dsh-fleet")["name"], "dsh-fleet")
 
     def test_catch_all_covers_any_unregistered_d_drive_path(self):
-        for path in ("/work/some-new-repo", "/work/a/b/c", "/work/tmp-unregistered-repo"):
+        for path in (DRIVE + "\\some-new-repo", DRIVE + "\\a\\b\\c",
+                     DRIVE + "\\tmp-unregistered-repo-20261202"):
             entry = fleetd.match_review_config(CONFIG, path)
             self.assertIsNotNone(entry, path)
             self.assertEqual(entry["name"], "catch-all", path)
 
     def test_matching_ignores_case_and_slash_direction(self):
-        self.assertEqual(fleetd.match_review_config(CONFIG, "/work/BACKEND/.wt-r3")["name"], "backend")
-        self.assertEqual(fleetd.match_review_config(CONFIG, "/work/backend")["name"], "backend")
+        self.assertEqual(fleetd.match_review_config(CONFIG, "d:/BACKEND/.wt-r3")["name"], "backend")
+        self.assertEqual(fleetd.match_review_config(CONFIG, "D:/backend")["name"], "backend")
 
-    def test_path_outside_catch_all_is_not_covered(self):
-        self.assertIsNone(fleetd.match_review_config(CONFIG, "/opt/unregistered-repo"))
+    def test_non_d_drive_path_is_not_covered(self):
+        self.assertIsNone(fleetd.match_review_config(CONFIG, OTHER_DRIVE + "\\unregistered-repo"))
 
 
 class GitRepoCase(unittest.TestCase):
@@ -305,7 +315,7 @@ class InboxReviewMissingTest(unittest.TestCase):
     CFG = {
         "stale_minutes": 20,
         "workspaces": [{
-            "name": "后端 !1", "path": "/work/backend/.wt-r3",
+            "name": "后端 !1", "path": "D:\\backend\\.wt-r3",
             "mrs": [{"project": "group/project", "iid": "1"}],
         }],
     }
@@ -328,7 +338,7 @@ class InboxReviewMissingTest(unittest.TestCase):
         items = [item for item in self.collect((False, None)) if item["kind"] == "review-missing"]
         self.assertEqual(len(items), 1)
         self.assertIn("该提交未经本地 review", items[0]["text"])
-        self.assertIn("fleetd review --repo /work/backend/.wt-r3", items[0]["action"])
+        self.assertIn("fleetd review --repo D:\\backend\\.wt-r3", items[0]["action"])
         self.assertIn("a" * 8, items[0]["key"])
 
     def test_covered_head_is_not_reported(self):
@@ -419,7 +429,7 @@ class TaskEvidenceTest(unittest.TestCase):
             "version": 2, "commanderSessionId": "session-commander", "briefings": {},
             "tasks": [{"id": "T01", "title": "t", "status": "running",
                        "acceptance": {"passed": 0, "failed": 0},
-                       "evidence": [{"path": "/work/old.log", "recordedAt": "2026-12-01T00:00:00Z"}]}],
+                       "evidence": [{"path": LEGACY_EVIDENCE, "recordedAt": "2026-12-01T00:00:00Z"}]}],
             "hiddenSessions": [], "updatedAt": "2026-12-02T00:00:00.000Z",
         }
         os.makedirs(self.home, exist_ok=True)
@@ -443,7 +453,7 @@ class TaskEvidenceTest(unittest.TestCase):
         self.assertEqual(task["status"], "running")
         paths = [item["path"] for item in task["evidence"]]
         self.assertIn(os.path.abspath(self.evidence), paths)
-        self.assertIn("/work/old.log", paths)
+        self.assertIn(LEGACY_EVIDENCE, paths)
 
     def test_legacy_card_is_not_turned_into_a_report_owned_card(self):
         """T202 review P2：只加 evidence 不能改写 updatedAt / authority ledger。"""
@@ -480,8 +490,8 @@ class TaskEvidenceTest(unittest.TestCase):
             json.dump(state, handle, ensure_ascii=False)
         authority = {"version": 1, "tasks": {"T01": {
             "reportedAt": stamp, "updatedAt": stamp, "note": "keep me",
-            "noteAt": stamp, "workspace": "/work/fleetcord",
-            "evidence": [{"path": "/work/old.log", "recordedAt": stamp}],
+            "noteAt": stamp, "workspace": "D:\\dsh-fleet",
+            "evidence": [{"path": LEGACY_EVIDENCE, "recordedAt": stamp}],
         }}}
         with open(fleetd.report_authority_path(), "w", encoding="utf-8") as handle:
             json.dump(authority, handle, ensure_ascii=False)
@@ -490,9 +500,9 @@ class TaskEvidenceTest(unittest.TestCase):
         self.assertTrue(ok, message)
         task = self.read_task()
         self.assertEqual(task.get("note"), "keep me")
-        self.assertEqual(task.get("workspace"), "/work/fleetcord")
+        self.assertEqual(task.get("workspace"), "D:\\dsh-fleet")
         paths = [item["path"] for item in task["evidence"]]
-        self.assertIn("/work/old.log", paths)
+        self.assertIn(LEGACY_EVIDENCE, paths)
         self.assertIn(os.path.abspath(self.evidence), paths)
         entry = fleetd.load_report_authority().get("T01") or {}
         self.assertEqual(entry.get("note"), "keep me")

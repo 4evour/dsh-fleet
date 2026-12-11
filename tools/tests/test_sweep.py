@@ -14,6 +14,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 
 import zstandard as zstd
@@ -67,7 +68,7 @@ class SweepTestBase(unittest.TestCase):
         self._saved = (fleetd.HOME, fleetd.SESSIONS)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        fleetd.HOME = os.path.join(self._tmp.name, "fleetcord")
+        fleetd.HOME = os.path.join(self._tmp.name, "dsh-fleet")
         fleetd.SESSIONS = os.path.join(self._tmp.name, "sessions")
         os.makedirs(fleetd.HOME, exist_ok=True)
         os.makedirs(fleetd.SESSIONS, exist_ok=True)
@@ -130,7 +131,19 @@ class SessionTurnStateTests(SweepTestBase):
         self.assertEqual(summary["lastType"], "turn/end")
         self.assertEqual(summary["events"], 3)
         self.assertEqual(summary["lastTimeMs"], EVENT_MS)
+        self.assertEqual(summary["turnEndMs"], EVENT_MS)
         self.assertIsNone(summary["error"])
+
+    def test_turn_end_time_is_not_moved_by_a_later_log_event(self):
+        # The silence net must compare card writes to the actual turn/end, not
+        # to a later message/tool event that shares the log's newest time.
+        later = EVENT_MS + 5000
+        path = self.write_session("session-w1", [turn_start(), turn_end(),
+                                                 assistant(seq=11, time_ms=later)])
+        summary = fleetd.session_turn_state(path)
+        self.assertEqual(summary["turn"], "ended")
+        self.assertEqual(summary["lastTimeMs"], later)
+        self.assertEqual(summary["turnEndMs"], EVENT_MS)
 
     def test_a_new_turn_start_means_the_worker_is_still_running(self):
         path = self.write_session("session-w1", [turn_start(), turn_end(seq=10), turn_start(seq=11)])
@@ -304,6 +317,127 @@ class SweepApplyTests(SweepTestBase):
         payload = self.sweep_json(apply=True)
         self.assertEqual(payload["applied"], [])
         self.assertEqual(pathlib.Path(fleetd.state_path()).read_text(encoding="utf-8"), before)
+
+
+class SweepStalledTests(SweepTestBase):
+    """T369: `sweep --apply` writes the stalled mark and tells the lead once.
+
+    A worker that is still mid-turn (no `turn/end`) but silent past the threshold
+    is a stall; a `turn/end` card stays with the silent-worker net.
+    """
+
+    def seed_session(self, session_id, minutes_ago, last="assistant/message"):
+        now_ms = int(time.time() * 1000)
+        self.write_session(session_id, [
+            {"type": "turn/start", "seq": 1,
+             "time": now_ms - int((minutes_ago + 5) * 60000)},
+            {"type": last, "seq": 2,
+             "time": now_ms - int(minutes_ago * 60000)},
+        ])
+
+    def seed_stalled(self, task_id="T30", session_id="session-w30", minutes_ago=12,
+                     last="assistant/message"):
+        self.write_state([task(task_id, status="running", worker=session_id)])
+        self.seed_session(session_id, minutes_ago, last)
+        return session_id
+
+    def queued(self, source=None):
+        path = fleetd.relay_queue_path()
+        if not os.path.exists(path):
+            return []
+        with open(path, "r", encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle if line.strip()]
+        return [entry for entry in entries
+                if source is None or entry.get("source") == source]
+
+    def test_apply_marks_the_card_and_notifies_once(self):
+        session_id = self.seed_stalled()
+        payload = self.sweep_json(apply=True)
+        self.assertEqual([item["taskId"] for item in payload["stalled"]["detected"]],
+                         ["T30"])
+        self.assertEqual([item["taskId"] for item in payload["stalled"]["notified"]],
+                         ["T30"])
+        queued = self.queued("fleet-stalled")
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["sessionId"], "session-commander")
+        self.assertIn("T30", queued[0]["text"])
+        self.assertIn("停摆", queued[0]["text"])
+
+        card = self.read_state()["tasks"][0]
+        self.assertEqual(card["status"], "running",
+                         "the card keeps its status: stalled is a field, not a status")
+        self.assertEqual(card["stalledAt"],
+                         payload["stalled"]["detected"][0]["stalledAt"])
+        self.assertIn("assistant/message", card["stalledReason"])
+        self.assertEqual(card["stalledNotifyKey"],
+                         payload["stalled"]["notified"][0]["key"])
+        self.assertEqual(card["workerSessionId"], session_id)
+
+        # A repeated sweep over the same epoch must not send a second notice.
+        second = self.sweep_json(apply=True)
+        self.assertEqual(second["stalled"]["notified"], [])
+        self.assertEqual(len(self.queued("fleet-stalled")), 1)
+
+    def test_plain_sweep_reports_a_stall_without_writing_state(self):
+        self.seed_stalled()
+        before = pathlib.Path(fleetd.state_path()).read_text(encoding="utf-8")
+        payload = self.sweep_json()
+        self.assertEqual([item["taskId"] for item in payload["stalled"]["detected"]],
+                         ["T30"])
+        self.assertEqual(payload["stalled"]["notified"], [])
+        self.assertEqual(pathlib.Path(fleetd.state_path()).read_text(encoding="utf-8"),
+                         before, "a listing sweep is read-only")
+        self.assertEqual(self.queued(), [])
+
+    def test_a_new_event_clears_the_mark_without_a_new_notice(self):
+        self.seed_stalled()
+        self.sweep_json(apply=True)
+        # The worker resumed: append a fresh tool/call frame to the same log.
+        path = self.session_path("session-w30")
+        with open(path, "ab") as handle:
+            handle.write(self.frame({
+                "type": "tool/call", "seq": 3, "time": int(time.time() * 1000)}))
+        payload = self.sweep_json(apply=True)
+        self.assertEqual(payload["stalled"]["detected"], [])
+        self.assertEqual(payload["stalled"]["cleared"], ["T30"])
+        card = self.read_state()["tasks"][0]
+        self.assertNotIn("stalledAt", card)
+        self.assertNotIn("stalledReason", card)
+        self.assertEqual(card["status"], "running")
+        self.assertEqual(len(self.queued("fleet-stalled")), 1,
+                         "recovery never alerts")
+
+    def test_turn_end_stays_with_the_silent_net(self):
+        self.seed_stalled(minutes_ago=30, last="turn/end")
+        payload = self.sweep_json(apply=True)
+        self.assertEqual(payload["stalled"]["detected"], [],
+                         "turn/end is the silent-worker net's case, not a stall")
+        self.assertEqual([item["taskId"] for item in payload["candidates"]], ["T30"])
+        card = self.read_state()["tasks"][0]
+        self.assertNotIn("stalledAt", card)
+
+    def test_a_live_tool_call_is_not_stalled(self):
+        self.seed_stalled(minutes_ago=2, last="tool/call")
+        payload = self.sweep_json(apply=True)
+        self.assertEqual(payload["stalled"]["detected"], [],
+                         "a long command that keeps emitting events is alive")
+        self.assertNotIn("stalledAt", self.read_state()["tasks"][0])
+
+    def test_task_filter_does_not_clear_unscanned_cards(self):
+        self.write_state([
+            task("T30", status="running", worker="session-w30"),
+            task("T31", status="running", worker="session-w31",
+                 stalledAt="2026-11-30T00:00:00.000Z", stalledReason="old mark"),
+        ])
+        self.seed_session("session-w30", 12)
+        self.seed_session("session-w31", 1)
+        payload = self.sweep_json(apply=True, task=["T30"])
+        self.assertEqual([item["taskId"] for item in payload["stalled"]["detected"]],
+                         ["T30"])
+        by_id = {item["id"]: item for item in self.read_state()["tasks"]}
+        self.assertIn("stalledAt", by_id["T30"])
+        self.assertIn("stalledAt", by_id["T31"],
+                      "--task T30 must not clear a card it did not scan")
 
 
 if __name__ == "__main__":

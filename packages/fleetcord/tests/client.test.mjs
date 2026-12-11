@@ -274,3 +274,117 @@ test('focusSession re-enters the panel only when asked', () => {
   focusSession('session-b', { reenter: false })
   assert.deepEqual(calls, ['workspace:session-b'])
 })
+
+// T350: reading moved out to the standalone @local/novel-reader plugin. Fleet
+// keeps one entry button and must not ship a pane, pagination or wheel paging.
+test('Fleet ships no novel pane or wheel paging and only delegates the entry', () => {
+  const { CLIENT_BUILD_TAG, FLEET_CSS, openNovelReader } = client.__internals
+  assert.ok(Number(CLIENT_BUILD_TAG.slice(1)) >= 1248, 'build tag must bump for T351')
+  assert.doesNotMatch(FLEET_CSS, /\.fleet-novel/)
+  assert.doesNotMatch(bundle, /NovelPane|wheelSteps|blockedUntil/)
+  assert.equal(typeof openNovelReader, 'function')
+})
+
+test('openNovelReader opens the reader tab directly when the host has a surface', async () => {
+  const { openNovelReader } = client.__internals
+  const opened = []
+  const result = await openNovelReader({
+    get: () => ({
+      openTab: (kind) => { opened.push(kind) },
+      mounted: { getSnapshot: () => 'session-a' },
+    }),
+  })
+  assert.equal(result.opened, true)
+  assert.deepEqual(opened, ['novelReader'])
+  assert.match(result.message, /已在右侧栏打开「阅读」/)
+})
+
+test('openNovelReader hands the main panel back to the Conversation when Fleet owns it', async () => {
+  const { openNovelReader, mountedSidebarSession } = client.__internals
+  let surface
+  let selectedPanel
+  const listeners = new Set()
+  const opened = []
+  const sidebarRight = {
+    // The real host throws exactly this while a global panel is selected.
+    openTab: (kind) => {
+      if (surface === undefined) throw new Error('sidebarRight: no session surface is mounted')
+      opened.push(kind)
+    },
+    mounted: {
+      getSnapshot: () => surface,
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
+    },
+  }
+  assert.equal(mountedSidebarSession(sidebarRight), '')
+  const result = await openNovelReader({
+    get: (name) => (name === 'sidebarRight' ? sidebarRight : undefined),
+    layout: {
+      selectPanel: (id) => {
+        selectedPanel = id
+        surface = 'session-a'
+        for (const listener of [...listeners]) listener()
+      },
+    },
+  }, { timeoutMs: 50 })
+  assert.equal(selectedPanel, null, 'selectPanel(null) selects the Conversation')
+  assert.equal(mountedSidebarSession(sidebarRight), 'session-a')
+  assert.deepEqual(opened, ['novelReader'])
+  assert.equal(result.opened, true)
+  assert.match(result.message, /切回对话/)
+})
+
+test('openNovelReader retries while the host commits the seat store', async () => {
+  const { openNovelReader } = client.__internals
+  let surface
+  let refusals = 2
+  const opened = []
+  const sidebarRight = {
+    // The `mounted` value arrives before the seat's adopted store does, so the
+    // first post-switch attempt can still be refused by the host.
+    openTab: (kind) => {
+      if (surface === undefined || refusals > 0) {
+        refusals -= 1
+        throw new Error('sidebarRight: no session surface is mounted')
+      }
+      opened.push(kind)
+    },
+    mounted: { getSnapshot: () => surface, subscribe: () => () => {} },
+  }
+  const result = await openNovelReader({
+    get: (name) => (name === 'sidebarRight' ? sidebarRight : undefined),
+    layout: { selectPanel: () => { surface = 'session-a' } },
+  }, { timeoutMs: 500 })
+  assert.equal(result.opened, true)
+  assert.deepEqual(opened, ['novelReader'])
+})
+
+test('openNovelReader reports precisely when it cannot open', async () => {
+  const { openNovelReader } = client.__internals
+  // No sidebar service at all: the reader plugin is not in this profile runtime.
+  const missing = await openNovelReader(undefined)
+  assert.equal(missing.opened, false)
+  assert.match(missing.message, /阅读器插件未就绪/)
+  // The service exists but the reader's client half never registered its kind.
+  const noKind = await openNovelReader({
+    get: () => ({ openTab: () => { throw new Error('sidebarRight: no tab type is registered as "novelReader"') } }),
+  })
+  assert.equal(noKind.opened, false)
+  assert.match(noKind.message, /阅读器客户端未加载/)
+  // A surface-less host without a layout service cannot hand the screen back.
+  const noLayout = await openNovelReader({
+    get: () => ({ openTab: () => { throw new Error('sidebarRight: no session surface is mounted') } }),
+  })
+  assert.equal(noLayout.opened, false)
+  assert.match(noLayout.message, /没有会话基面/)
+  // The Conversation never mints a surface: the click must not claim success.
+  const timedOut = await openNovelReader({
+    get: (name) => (name === 'sidebarRight' ? {
+      openTab: () => { throw new Error('sidebarRight: no session surface is mounted') },
+      mounted: { getSnapshot: () => undefined, subscribe: () => () => {} },
+    } : undefined),
+    layout: { selectPanel: () => {} },
+  }, { timeoutMs: 10 })
+  assert.equal(timedOut.opened, false)
+  assert.match(timedOut.message, /还没渲染右栏/)
+})

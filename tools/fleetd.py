@@ -27,11 +27,17 @@ Commands
   register <alias> <session-id>
                          register an existing DSH session under an alias (then `send` works)
   spawn <alias> --cwd DIR --title TITLE --prompt TEXT [--task T07]
+        [--no-cwd-guard]
                          create a new DSH session, register it under <alias>, deliver the
-                         first prompt (file bridge through the fleetcord host plugin) and
-                         bind the created Session to its task card (`workerSessionId`,
-                         `status=running`, workspace, reporter; note/acceptance/evidence
-                         are report-owned and left alone)
+                         first prompt and bind the created Session to its task card. The
+                         alias is an internal id only (ascii, [a-z0-9][a-z0-9_-]{0,31});
+                         `--title` is REQUIRED and must be human-readable Chinese (P1-2:
+                         spawn and register share this one policy; omitting the title is a
+                         usage error with a suggested title, never a silent alias copy).
+                         T368: `--cwd` must equal the first path on the task book's
+                         【工作区】 line (`--cwd-guard` is on by default; `--no-cwd-guard`
+                         disables the path match only, the directory-exists check always
+                         stays on)
   backfill-worker [--apply] [--json]
                          fill `workerSessionId` on cards that still have none, matching
                          the card title against targets.json aliases (exact, then
@@ -249,6 +255,21 @@ SPAWN_PENDING = os.path.join(HOME, "spawn-pending.jsonl")
 MAX_SPAWN_PROMPT = 64 * 1024
 MAX_SPAWN_TITLE = 200
 SPAWN_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+# P1-2: `spawn` 与 `register` 共用同一条命名策略——别名是内部标识，必须 ascii；
+# 中文/人类可读内容一律进 title。任何入口都不许把中文塞进 alias。
+ALIAS_POLICY_HELP = ("别名只作内部标识：必须匹配 [a-z0-9][a-z0-9_-]{0,31}；"
+                     "中文请写进 --title（人类可读标题）")
+
+
+def validate_alias(alias, source="alias"):
+    """Normalize + enforce the one alias policy used by spawn and register."""
+    value = (alias or "").strip().lower()
+    if value == "":
+        raise SystemExit("%s is empty — %s" % (source, ALIAS_POLICY_HELP))
+    if not SPAWN_ALIAS_RE.match(value):
+        raise SystemExit("%s %r 不合法 — %s" % (source, alias, ALIAS_POLICY_HELP))
+    return value
+
 TARGETS_FILE = (os.environ.get("FLEET_TARGETS")
                 or os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets.json"))
 
@@ -305,11 +326,12 @@ def write_watch_heartbeat(cycle, interval, state="running", result=None, error=N
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
         summary = (
             "[%s] #%d sessions=%d read=%d events=%d reports=%d state_written=%s "
-            "skipped_report_source=%d"
+            "skipped_report_source=%d skipped_stale_round=%d"
             % (stamp, cycle, result.get("session_files", 0), result.get("files_read", 0),
                result.get("events", 0), result.get("reports", 0),
                "yes" if result.get("state_written") else "no",
-               int(result.get("skipped_report_source") or 0))
+               int(result.get("skipped_report_source") or 0),
+               int(result.get("skipped_stale_round") or 0))
         )
         extra = {
             "summary": summary,
@@ -451,8 +473,142 @@ def tail_events(path, want_front=0, want_back=0):
     return tail
 
 
+# ---------------------------------------------------------------------------
+# 会话标题：别名只是内部标识，老板看到的是「这个会话在干什么」。
+#
+# P1-2 起 `spawn --title` 必填，且必须是中文人类可读（别名形状/纯 ascii 直接报错）。
+# 模型推荐标题仍可由「卡片标题 > 任务书首句」现算，但只出现在错误提示里，不再
+# 静默替代 `--title`。展示侧（status / targets --titles）把 alias 翻译成中文：
+# 卡片 workerSessionId 绑定 > 会话日志里的 `session/title`（DSH 的 GUI 标题）> 空。
+# ---------------------------------------------------------------------------
+SESSION_TITLE_SCAN_BYTES = 16 * 1024 * 1024
+DEFAULT_TITLE_MAX_CHARS = 24
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def validate_human_title(title, source="--title"):
+    """P1-2: 标题必须中文人类可读；别名形状或纯 ascii 的标题直接拒绝。
+
+    老板在 GUI/汇报里看到的是标题，不是 alias。`spawn` 以前允许把别名抄进
+    `--title`，于是 `fe-563b` 成了「任务名」；这里把那条路堵死。
+    """
+    value = (title or "").strip()
+    if value == "":
+        raise SystemExit(
+            "%s 不能为空：标题必须是中文人类可读（%s）" % (source, ALIAS_POLICY_HELP))
+    if CJK_RE.search(value):
+        return value
+    if SPAWN_ALIAS_RE.match(value.lower()):
+        raise SystemExit(
+            "%s「%s」是别名形状，不是给人看的标题（%s）。例：--title \"T394 · 证书前端第4轮\""
+            % (source, value, ALIAS_POLICY_HELP))
+    raise SystemExit(
+        "%s「%s」没有中文：标题必须中文人类可读（老板在 GUI 里看的是标题，不是别名）"
+        % (source, value))
+
+
+
+def safe_state():
+    """读 state.json；只读展示用途，读不到就退化成空 dict（不写任何东西）。"""
+    try:
+        state = _decode_state(_read_state_bytes())
+    except (FleetdError, OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def card_titles_by_session():
+    """workerSessionId -> 卡片标题（键是去掉 session- 前缀的会话 id）。"""
+    out = {}
+    for task in safe_state().get("tasks") or []:
+        if not isinstance(task, dict):
+            continue
+        session = str(task.get("workerSessionId") or "").strip()
+        title = str(task.get("title") or "").strip()
+        if session and title:
+            out[session_key(session)] = title
+    return out
+
+
+def card_title_for_task(task_id):
+    """卡片标题；任务号自己当标题（新建卡的默认值）时返回空串。"""
+    want = str(task_id or "").strip().upper()
+    if want == "":
+        return ""
+    best = ""
+    for task in safe_state().get("tasks") or []:
+        if not isinstance(task, dict) or str(task.get("id") or "").strip().upper() != want:
+            continue
+        candidate = str(task.get("title") or "").strip()
+        if candidate and candidate.upper() != want:
+            best = candidate
+    return best
+
+
+def scan_session_log(path):
+    """一次流式扫描拿到「最后事件类型 + 最后助手摘要 + 会话标题」。
+
+    与 `tail_events` 的区别：`session/title` 事件通常出现在会话开头（DSH 在
+    用户发第一条消息后就定标题），只读尾部会漏掉，所以这里整文件扫描，并用
+    SESSION_TITLE_SCAN_BYTES 封顶避免超大日志拖慢 `status`。
+    """
+    last_kind, last_assistant, title = "", "", ""
+    try:
+        with open(path, "rb") as handle:
+            reader = zstd.ZstdDecompressor().stream_reader(handle)
+            buf = b""
+            consumed = 0
+            while consumed < SESSION_TITLE_SCAN_BYTES:
+                chunk = reader.read(1 << 16)
+                if not chunk:
+                    break
+                consumed += len(chunk)
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    kind = event.get("type") or ""
+                    if kind:
+                        last_kind = kind
+                    if kind == "assistant/message":
+                        snippet = text_of(
+                            (((event.get("data") or {}).get("message") or {}).get("content")), 160)
+                        if snippet.strip():
+                            last_assistant = snippet.replace("\n", " ")
+                    elif kind == "session/title":
+                        candidate = str(((event.get("data") or {}).get("title")) or "").strip()
+                        if candidate:
+                            title = candidate
+    except (OSError, zstd.ZstdError):
+        return last_kind, last_assistant, title
+    return last_kind, last_assistant, title
+
+
+def display_session_title(session_id, card_titles=None):
+    """一个会话给人看的标题；卡片 > 日志 > 空串（调用方决定怎么兜底）。"""
+    key = session_key(str(session_id or ""))
+    hit = (card_titles or {}).get(key)
+    if hit:
+        return hit
+    path = find_session_file(str(session_id or ""))
+    if path:
+        _kind, _snippet, title = scan_session_log(path)
+        if title:
+            return title
+    return ""
+
+
 def command_status(_args):
     targets = load_targets()
+    titles = card_titles_by_session()
     for alias in sorted(targets):
         session_id = targets[alias]
         path = find_session_file(session_id)
@@ -462,18 +618,11 @@ def command_status(_args):
         # 2026-12-03（T220）：带上日期。以前只印 HH:MM:SS，11-29 的时间会被读成
         # 「今天 15:19–16:44」（T219 报告 §1.2 的误读根因）。
         mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%m-%d %H:%M")
-        events = tail_events(path)
-        last_assistant = ""
-        last_kind = ""
-        for event in events:
-            kind = event.get("type") or ""
-            if kind:
-                last_kind = kind
-            if kind == "assistant/message":
-                snippet = text_of((((event.get("data") or {}).get("message") or {}).get("content")), 160)
-                if snippet.strip():
-                    last_assistant = snippet.replace("\n", " ")
-        print("%s  %s  last=%s  %s" % (alias, mtime, last_kind, last_assistant))
+        last_kind, last_assistant, log_title = scan_session_log(path)
+        title = titles.get(session_key(session_id)) or log_title
+        # 标题紧跟在 last= 列之后：`_worker_status_map` 只解析前四列，加列不影响它。
+        label = ("「%s」  " % title) if title else ""
+        print("%s  %s  last=%s  %s%s" % (alias, mtime, last_kind, label, last_assistant))
     return 0
 
 
@@ -520,7 +669,12 @@ def _send_via_steer(session_id, text, timeout=SEND_STEER_TIMEOUT_SECONDS):
 def command_send(args):
     targets = load_targets()
     session_id = resolve_target(args.target, targets)
-    text = " ".join(args.text).strip()
+    message_file = getattr(args, "file", None)
+    if message_file:
+        with open(message_file, encoding="utf-8-sig") as handle:
+            text = handle.read().strip()
+    else:
+        text = " ".join(args.text).strip()
     if text == "":
         raise SystemExit("text is empty")
     if not getattr(args, "queue", False):
@@ -603,8 +757,15 @@ def command_targets(args):
         else:
             print("route: ok  commander=%s  lead=commander=state" % commander)
         return 0 if not issues else 2
+    # 别名是内部标识，`--titles` 把每个别名翻成中文标题（卡片 > 会话 GUI 标题）。
+    titles = card_titles_by_session() if getattr(args, "titles", False) else None
     for alias, session_id in sorted(load_targets().items()):
-        print("%s  %s" % (alias, session_id))
+        if titles is None:
+            print("%s  %s" % (alias, session_id))
+            continue
+        title = display_session_title(session_id, titles)
+        print("%s  %s  %s" % (alias, session_id,
+                              title or "（无中文标题：先建卡，或 spawn 时给中文 --title）"))
     return 0
 
 
@@ -625,9 +786,7 @@ def register_alias(alias, session_id, force=False):
     the new alias. Without it a conflicting alias or an already registered
     session is an operator error (never a silent rename).
     """
-    alias = alias.strip().lower()
-    if alias == "":
-        raise SystemExit("alias is empty")
+    alias = validate_alias(alias)
     # Same lock as state writes: two parallel spawn/register calls must not
     # read the same targets.json and overwrite each other's new alias.
     with file_lock(TARGETS_FILE + ".lock"):
@@ -753,7 +912,16 @@ NOT_CREATED_CODES = ("spawn/expired", "spawn/create-failed", "spawn/cwd-not-foun
 
 
 def reconcile_spawn_pending(now=None):
-    """Settle alias reservations against durable spawn receipts (and expiry)."""
+    """Settle alias reservations against durable spawn receipts (and expiry).
+
+    Settling also FINISHES the card binding of the settled reservation: `main()`
+    reconciles before it dispatches ANY command, so a `--reuse-session-id` retry
+    would otherwise find the record gone and could no longer tell that the card
+    still names the worker from before the first attempt (review R2-1). The
+    bindings are collected under the pending lock and written after it is
+    released, so the pending and state locks are never nested.
+    """
+    settled = []
     with file_lock(SPAWN_PENDING + ".lock"):
         pending = read_pending()
         if not pending:
@@ -766,24 +934,80 @@ def reconcile_spawn_pending(now=None):
             result = results.get(entry.get("requestId"))
             if result is not None:
                 if result.get("ok"):
-                    bind_alias(entry["alias"], result.get("sessionId") or session_id, expected=session_id)
+                    actual = result.get("sessionId") or session_id
+                    # The receipt proves the Session exists. An operator (or a
+                    # competing spawn) that took the alias away only takes the
+                    # NAME: the card binding does not depend on it, and the
+                    # in-command alias-conflict exit already binds the card in
+                    # the same situation. Settling here keeps recovery uniform
+                    # (review R4 open question).
+                    bind_alias(entry["alias"], actual, expected=session_id)
+                    settled.append((entry, actual))
                 elif result.get("code") in NOT_CREATED_CODES:
                     rollback_alias_reservation(entry["alias"], session_id, entry.get("previous") or {}, expected=session_id)
                 else:
                     actual = result.get("sessionId")
                     if actual and actual != session_id and bind_alias(entry["alias"], actual, expected=session_id):
+                        settled.append((entry, actual))
                         continue
                     keep.append(entry)
                 continue
             # A session log proves delivery even without a receipt; a bare past
             # deadline proves the host will reject the request from now on.
             if find_session_file(session_id or "") is not None:
+                # Same rule as the receipt branch: the log proves the Session
+                # exists, so an alias taken by someone else must not cost the
+                # card its binding.
                 bind_alias(entry["alias"], session_id, expected=session_id)
+                settled.append((entry, session_id))
             elif now >= float(entry.get("deadline") or 0) + 60:
                 rollback_alias_reservation(entry["alias"], session_id, entry.get("previous") or {}, expected=session_id)
             else:
                 keep.append(entry)
         write_pending(keep)
+    for entry, session_id in settled:
+        settle_spawn_pending_card(entry, session_id)
+
+
+def settle_spawn_pending_card(entry, session_id):
+    """Bind a settled spawn reservation to its card, like a retry would.
+
+    The reservation carries everything the first attempt knew: which card it was
+    for (`bindTaskId`), the round it promised (`targetRound`), and the worker the
+    card named before it started (`cardWorkerBefore`). Replaying those through
+    `bind_spawn_card` is what makes a timed-out spawn recoverable AFTER reconcile
+    deleted the record.
+
+    Reservations written before those fields existed fall back to the alias
+    convention (`spawn t169` selects card T169), which is exactly how the first
+    attempt picked the card; `spawn_card_update` still refuses to steal a card
+    whose worker is neither the recorded pre-spawn worker nor unbound.
+
+    Best-effort by contract: this runs from every fleetd command, so a card
+    write failure must never fail the reconciling command.
+    """
+    task_id = entry.get("bindTaskId")
+    if not (isinstance(task_id, str) and task_id.strip()):
+        try:
+            derived, source = derive_spawn_task_id(None, entry.get("alias"), "")
+            task_id = card_bind_task_id(derived, source)
+        except ReportError:
+            task_id = None
+    if not isinstance(task_id, str) or task_id.strip() == "":
+        return None
+    recorded = entry.get("cardWorkerBefore")
+    recorded = recorded.strip() if isinstance(recorded, str) and recorded.strip() else None
+    target = entry.get("targetRound")
+    try:
+        return bind_spawn_card(
+            task_id, session_id,
+            title=entry.get("title", None), workspace=entry.get("workspace", None),
+            spawn_started_at=entry.get("startedAt", None),
+            retry_of=session_id,
+            target_round=target if isinstance(target, int) and target > 0 else None,
+            retry_previous_worker=recorded)
+    except (FleetdError, ReportError, OSError):
+        return None
 
 
 def command_register(args):
@@ -799,10 +1023,15 @@ def command_register(args):
         raise SystemExit(
             "session log not found: %s (looked under %s)" % (session_id, SESSIONS)
         )
-    register_alias(args.alias, session_id, force=args.force)
+    try:
+        # P1-2: same alias policy as spawn; Chinese goes into a title, not an alias.
+        register_alias(args.alias, session_id, force=args.force)
+    except SystemExit as error:
+        print("register: %s" % error, file=sys.stderr)
+        return 1
     # An operator rebind wins over any stale spawn reservation for this alias.
     drop_pending_alias(args.alias.strip().lower(), session_id)
-    alias = args.alias.strip().lower()
+    alias = validate_alias(args.alias)
     print("registered %s -> %s" % (alias, session_id))
     print("next: fleetd send %s <task text>" % alias)
     return 0
@@ -824,11 +1053,206 @@ def _utf16_len(value):
     return len(value.encode("utf-16-le")) // 2
 
 
+# ---------------------------------------------------------------------------
+# T368: the task book's 【工作区】 and `--cwd` must be the same directory.
+#
+# `--cwd` used to be the spawn-time session root only. When the task book said
+# "work in D:\\backend\\.wt-m1" but `--cwd` was the tool repo, the worker had
+# to follow a prose convention instead of the parameter. The guard below makes
+# that convention executable: the first path on the 【工作区】 line must match
+# `--cwd` after os.path.normcase(os.path.abspath(...)). Legacy task books
+# without the field only warn (the directory-exists check still applies).
+# ---------------------------------------------------------------------------
+BRIEF_WORKSPACE_MARK = "【工作区】"
+# The task-book template also spells the same field 【本机路径】 (T368-era
+# template). Accept both so the guard does not silently downgrade a newer
+# template to "legacy brief without a workspace".
+BRIEF_WORKSPACE_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?\**[ \t]*(?:【工作区】|【本机路径】)\**[ \t]*[:：]?[ \t]*(.+)$",
+    re.MULTILINE,
+)
+_PATH_TOKEN_RE = re.compile(
+    r"`([^`\n]+)`|([A-Za-z]:[\\/][^\s`'\"“”‘’（）()\[\]【】<>;；,，、*?|]*)"
+)
+
+
+def _is_windows_path(value):
+    return bool(re.match(r"^[A-Za-z]:[\\/]", value))
+
+
+def _norm_workspace_path(path):
+    """Absolute + normcase: the exact comparison form T368 requires."""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path).strip())))
+
+
+def parse_brief_workspaces(prompt):
+    """Return the paths declared on the task book's workspace line, in order.
+
+    The canonical field is 【工作区】; the T368-era template's 【本机路径】 is
+    accepted as the same field. The first path is the directory `--cwd` must
+    equal; the rest are hints (cross-repo tasks: only the first repo is
+    writable). Both backticked and bare drive-letter paths are accepted in
+    line order (backticks matter when the path contains spaces). `[]` means
+    the field is absent (legacy task book).
+
+    Only that line is parsed, so absolute paths in the injected `fleetd
+    report` clause or elsewhere in the prompt never compete with it.
+    """
+    match = BRIEF_WORKSPACE_RE.search(prompt or "")
+    if not match:
+        return []
+    line = match.group(1)
+    raw = []
+    for item in _PATH_TOKEN_RE.finditer(line):
+        value = (item.group(1) or item.group(2) or "").strip()
+        if _is_windows_path(value):
+            raw.append(value)
+    paths = []
+    seen = set()
+    for item in raw:
+        if not _is_windows_path(item):
+            continue
+        key = _norm_workspace_path(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(item)
+    return paths
+
+
+def guard_spawn_cwd(prompt, cwd, enabled=True):
+    """Enforce `--cwd` == the first task-book 【工作区】 path (T368).
+
+    Raises SystemExit(1) on a mismatch or a missing/non-directory `--cwd`.
+    Returns the parsed paths (`[]` = legacy brief that only warned). With
+    `enabled=False` the path match is skipped; `build_spawn_request` still
+    rejects a missing directory.
+    """
+    workspaces = parse_brief_workspaces(prompt)
+    if not enabled:
+        return workspaces
+    cwd_norm = _norm_workspace_path(cwd)
+    if not os.path.isdir(cwd_norm):
+        print(
+            "spawn: --cwd 不存在或不是目录，拒绝派单：%s\n"
+            "  建议: 先创建/确认工作区（代码任务用对应 worktree，工具/文档任务用工具仓根目录）。"
+            % cwd_norm,
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if not workspaces:
+        # Legacy compatibility: old task books have no 【工作区】 line. Do not
+        # block them, but make the missing declaration visible on stderr.
+        print(
+            "spawn: 警告：任务书没有%s字段（旧任务书兼容，放行；也接受【本机路径】）。\n"
+            "  --cwd 仍按目录校验：%s\n"
+            "  建议: 新任务书补一行 `%s%s`，且与 --cwd 完全一致。"
+            % (BRIEF_WORKSPACE_MARK, cwd_norm, BRIEF_WORKSPACE_MARK, cwd_norm),
+            file=sys.stderr,
+        )
+        return []
+    primary = workspaces[0]
+    primary_norm = _norm_workspace_path(primary)
+    if primary_norm != cwd_norm:
+        print(
+            "spawn: --cwd 与任务书【工作区】不一致，拒绝派单（--cwd-guard 默认开启）。\n"
+            "  --cwd      : %s（解析后：%s）\n"
+            "  【工作区】  : %s（解析后：%s）\n"
+            "  建议: 按 lead 对任务性质的判断，把两者写成同一个绝对路径——代码任务用对应\n"
+            "        worktree（如 D:\\backend\\.wt-m1），工具/文档/巡检用工具仓根目录，\n"
+            "        评审工具用 D:\\local-review。确认只是排障时才加 --no-cwd-guard。"
+            % (str(cwd).strip(), cwd_norm, primary, primary_norm),
+            file=sys.stderr,
+        )
+        if len(workspaces) > 1:
+            print(
+                "  提示: 【工作区】还列了 %d 个路径（仅提示，不参与 cwd 判定）：%s"
+                % (len(workspaces) - 1, "; ".join(workspaces[1:])),
+                file=sys.stderr,
+            )
+        raise SystemExit(1)
+    if len(workspaces) > 1:
+        print(
+            "spawn: 提示：【工作区】还列了 %d 个路径（只读/参考，不参与 cwd 判定）：%s"
+            % (len(workspaces) - 1, "; ".join(workspaces[1:])),
+            file=sys.stderr,
+        )
+    return workspaces
+
+
+# ---------------------------------------------------------------------------
+# spawn 的默认标题：不填 --title 时也必须给人看的中文名。
+#
+# 旧的 `--title required=True` 只逼着调用方把别名再抄一遍（fe-563b /
+# cert-1282c）：参数校验过了，但老板在 GUI 里仍然看不出这个会话在干什么。
+# 现在 --title 可省，缺省时按「卡片标题 > 任务书首句」生成；展示靠
+# `status` / `targets --titles`（见文件前部的会话标题工具）。
+# ---------------------------------------------------------------------------
+PROMPT_TASK_LINE_RE = re.compile(r"^[ \t]*【(?:任务|目标|需求)】[ \t]*[:：]?[ \t]*(.+)$",
+                                 re.MULTILINE)
+TITLE_NOISE_RE = re.compile(r"[`*_>#]+")
+
+
+def _clean_title_text(text):
+    text = TITLE_NOISE_RE.sub(" ", text or "")
+    text = re.sub(r"\s+", " ", text).strip(" -—·:：,，。;；、|")
+    return text
+
+
+def _truncate_title(text, limit=DEFAULT_TITLE_MAX_CHARS):
+    """标题超长时优先断在标点（其次空格），不要切在半个词/半个句子上。"""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    floor = max(len(head) // 2, 0)
+    for marks in ("，。、；：,.;:!！?？", " "):
+        for index in range(len(head) - 1, floor, -1):
+            if head[index] in marks:
+                return head[:index].strip(" -—·:：,，。;；、|")
+    return head.strip(" -—·:：,，。;；、|")
+
+
+# 任务书开头这些段落是模板噪声，不能拿来当标题。
+PROMPT_NOISE_PREFIXES = ("【交付", "【工作区", "【约束", "【验收", "【背景", "【硬性")
+
+
+def prompt_title_candidate(prompt):
+    """任务书里最适合当标题的一句：优先【任务】行，否则第一个像句子的非空行。"""
+    match = PROMPT_TASK_LINE_RE.search(prompt or "")
+    if match:
+        candidate = _clean_title_text(match.group(1))
+        if candidate:
+            return candidate
+    for line in (prompt or "").splitlines():
+        candidate = _clean_title_text(line)
+        if candidate.startswith(PROMPT_NOISE_PREFIXES):
+            continue
+        if len(candidate) >= 4 and not candidate.startswith(("http://", "https://", "```")):
+            return candidate
+    return ""
+
+
+def derive_default_spawn_title(task_id, prompt, alias, card_title=""):
+    """(--title 缺省) 返回 (中文标题, 来源说明)，便于在 stderr 说清楚标题从哪来。"""
+    task_prefix = "%s · " % str(task_id).strip() if task_id else ""
+    if card_title and CJK_RE.search(card_title):
+        return task_prefix + _truncate_title(card_title), "卡片 %s 的标题" % task_id
+    candidate = prompt_title_candidate(prompt)
+    if candidate and CJK_RE.search(candidate):
+        return task_prefix + _truncate_title(candidate), "任务书【任务】行"
+    # 任务是英文/没有可读首句：给个诚实的中文占位，而不是把别名当标题。
+    return "未命名任务（%s）" % alias, "兜底占位（任务书里没有中文首句）"
+
+
 def build_spawn_request(alias, cwd, title, prompt, session_id=None, request_id=None):
-    """Validate one spawn request and return the JSONL record."""
-    alias = alias.strip().lower()
-    if not SPAWN_ALIAS_RE.match(alias):
-        raise SystemExit("alias must match [a-z0-9][a-z0-9_-]{0,31}: %s" % alias)
+    """Validate one spawn request and return the JSONL record.
+
+    Alias follows the shared policy; the *human-readable* title rule is enforced
+    by `command_spawn` (the CLI boundary) so internal callers/tests can still
+    build a request without inventing a Chinese title.
+    """
+    alias = validate_alias(alias)
     cwd_path = os.path.abspath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd_path):
         raise SystemExit("cwd is not a directory: %s" % cwd_path)
@@ -952,6 +1376,79 @@ def _reject_spawn_alias_conflict(targets, alias, session_id, force):
             )
 
 
+def spawn_retry_command(request, bind_task_id=None, no_clause=False):
+    """Replayable idempotent retry for a spawn whose outcome is unknown.
+
+    Every recovery hint carries the card selection and the clause switch: `--task`
+    decides which card receives the new Session, and a `--no-report-clause` spawn
+    must not silently regain the clause when the operator replays the hint.
+    """
+    parts = ["fleetd", "spawn", request["alias"],
+             "--cwd", shlex.quote(request["cwd"]),
+             "--title", shlex.quote(request["title"]),
+             "--prompt", "..."]
+    if bind_task_id:
+        parts.extend(["--task", bind_task_id])
+    if no_clause:
+        parts.append("--no-report-clause")
+    parts.extend(["--reuse-session-id", request["sessionId"]])
+    return " ".join(parts)
+
+
+def apply_spawn_card_binding(task_id, session_id, title, workspace,
+                            spawn_started_at=None, retry_of=None, target_round=None,
+                            retry_previous_worker=None):
+    """Bind the created Session to its card; returns (payload_card, warnings).
+
+    Shared by BOTH success exits: a Session that exists deserves its binding even
+    when the alias could not be bound, so the alias-conflict return must not skip
+    the card write. Never raises: a card failure must not fail a created Session.
+    """
+    try:
+        result = bind_spawn_card(task_id, session_id, title=title, workspace=workspace,
+                                 spawn_started_at=spawn_started_at, retry_of=retry_of,
+                                 target_round=target_round,
+                                 retry_previous_worker=retry_previous_worker)
+    except (FleetdError, OSError) as error:
+        return {"ok": False, "taskId": task_id, "error": str(error)}, [str(error)]
+    warnings = list(result.get("warnings") or [])
+    return {
+        "ok": True,
+        "taskId": result["taskId"],
+        "created": result["created"],
+        "written": bool(result.get("written")),
+        "workerSessionId": result["task"].get("workerSessionId"),
+        "workerBound": bool(result.get("workerBound")),
+        "workerRejected": result.get("workerRejected"),
+        "changed": result["changed"],
+        "warnings": warnings,
+    }, warnings
+
+
+def describe_card_binding(card, session_id):
+    """One human line for whatever the card write actually did.
+
+    Every renderer (success, partial failure) uses this so a rejected binding or
+    a kept foreign worker can never be printed as "bound to <new Session>".
+    """
+    task_id = card.get("taskId")
+    bound = card.get("workerSessionId") or ""
+    # The card's real worker wins over the rejection reason: a rejected bind can
+    # still leave the previous round's worker in place, and reporting "no worker"
+    # there would be wrong.
+    if bound != "" and session_key(bound) != session_key(session_id):
+        if card.get("workerRejected"):
+            return ("%s keeps its existing worker %s (new binding refused: %s)"
+                    % (task_id, bound, card["workerRejected"]))
+        return "%s keeps its existing worker %s" % (task_id, bound)
+    if card.get("workerRejected"):
+        return "%s has NO worker binding (%s)" % (task_id, card["workerRejected"])
+    if card.get("written"):
+        return "%s %s (workerSessionId=%s)" % (
+            "created" if card.get("created") else "updated", task_id, bound or session_id)
+    return "%s already bound to %s (left unchanged)" % (task_id, bound or session_id)
+
+
 def _spawn_result_payload(request, result):
     return {
         "ok": bool(result.get("ok")),
@@ -972,9 +1469,14 @@ REPORT_CLAUSE_PLACEHOLDER = "<Txx>"
 # only writes a text summary leaves its card running and the commander has to
 # sweep manually.
 REPORT_CLAUSE_TEMPLATE = (
-    "【交付硬性要求】任务结束时必须执行 python \"%s\" report --task %s "
+    "【交付硬性要求】任务结束时必须执行 python \"%s\" report --task %s%s "
     "--status <...> --acceptance <N/M> --note <...>，否则本轮按「未交付」处理，不进验收队列。"
 )
+# Why the round is injected: the commander wake-up is deduped on taskId:round, and
+# a worker can finish before `spawn` gets to write the card. Without an explicit
+# --round the report would inherit the PREVIOUS round and its wake-up would look
+# like a duplicate.
+REPORT_CLAUSE_ROUND = " --round %d"
 SPAWN_TASK_ALIAS_RE = re.compile(r"^t-?(\d{1,4})$", re.IGNORECASE)
 SPAWN_TASK_TITLE_RE = re.compile(r"(?<![A-Za-z0-9])T-?(\d{1,4})(?![0-9])", re.IGNORECASE)
 
@@ -1005,6 +1507,80 @@ def derive_spawn_task_id(explicit, alias, title):
 CARD_BIND_TASK_SOURCES = ("explicit", "alias")
 
 
+def prospective_spawn_round(task_id, session_id=None, pending_entry=None):
+    """Round the injected clause should ask the worker to report.
+
+    Read before the host prompt so a fast worker still reports the right round.
+
+    Only a retry of a card that ALREADY names this Session stays in the current
+    round (`spawn_card_update` then keeps the card in flight and does not
+    advance). A retry that still sees the worker from before the first attempt
+    completes that attempt, so the clause must ask for the round the attempt
+    promised — N+1 — instead of inheriting the previous round (review R2-2).
+    `pending_entry` is the reservation the first attempt wrote: it may already
+    have been settled by `main()`'s reconcile, in which case `targetRound` is
+    gone and the card's own worker decides.
+    """
+    if not isinstance(task_id, str) or task_id == "":
+        return None
+    try:
+        state = _decode_state(_read_state_bytes())
+    except (FleetdError, OSError):
+        return None
+    entry = pending_entry if isinstance(pending_entry, dict) else {}
+    target = entry.get("targetRound")
+    target = target if isinstance(target, int) and target > 0 else None
+    recorded = entry.get("cardWorkerBefore")
+    recorded = recorded.strip() if isinstance(recorded, str) and recorded.strip() else ""
+    for task in state.get("tasks") or []:
+        if isinstance(task, dict) and str(task.get("id", "")).upper() == task_id.upper():
+            try:
+                current = int(task.get("round") or 0)
+            except (TypeError, ValueError):
+                current = 0
+            if not session_id:
+                return current + 1
+            worker = task.get("workerSessionId")
+            worker = worker.strip() if isinstance(worker, str) else ""
+            if worker != "" and session_key(worker) == session_key(session_id):
+                # The card already names this Session: the retry cannot advance
+                # it, so the clause must ask for the card's current round.
+                return max(current, 1)
+            if target is not None:
+                # The first attempt already decided the round this retry is for.
+                # A card another writer pushed further keeps its newer round.
+                return max(target, current, 1)
+            if recorded != "" and worker != "" and session_key(recorded) == session_key(worker):
+                # Same proof the binder uses (`still_pre_spawn_worker`): the card
+                # still names the worker from before the first attempt, so this
+                # retry finishes the attempt and opens the round it promised.
+                return current + 1
+            # Everything else only fills a binding, exactly like the binder: the
+            # clause must not ask for a round the card will not reach.
+            return max(current, 1)
+    return 1
+
+
+def card_worker_snapshot(task_id):
+    """Worker the card names BEFORE a spawn attempt (None when unknown/unbound).
+
+    Recorded in spawn-pending so a later `--reuse-session-id` retry can tell
+    "the card still points at the worker from before this spawn" (finish the
+    binding) from "another writer rebound the card meanwhile" (leave it).
+    """
+    if not isinstance(task_id, str) or task_id == "":
+        return None
+    try:
+        state = _decode_state(_read_state_bytes())
+    except (FleetdError, OSError):
+        return None
+    for task in state.get("tasks") or []:
+        if isinstance(task, dict) and str(task.get("id", "")).upper() == task_id.upper():
+            worker = task.get("workerSessionId")
+            return worker.strip() if isinstance(worker, str) and worker.strip() else None
+    return None
+
+
 def card_bind_task_id(task_id, task_source):
     """Task id this spawn may write to, or None when only the clause may use it."""
     if task_id is None or task_source not in CARD_BIND_TASK_SOURCES:
@@ -1012,24 +1588,39 @@ def card_bind_task_id(task_id, task_source):
     return task_id
 
 
-def report_clause(task_id):
+def report_clause(task_id, round_number=None):
+    round_arg = REPORT_CLAUSE_ROUND % round_number if isinstance(round_number, int) else ""
     return REPORT_CLAUSE_TEMPLATE % (os.path.abspath(__file__),
-                                     task_id or REPORT_CLAUSE_PLACEHOLDER)
+                                     task_id or REPORT_CLAUSE_PLACEHOLDER, round_arg)
 
 
-def inject_report_clause(prompt, task_id):
-    """Prepend the delivery clause once; an already-claused prompt is untouched."""
-    if REPORT_CLAUSE_MARK in prompt[:200]:
-        return prompt
-    return report_clause(task_id) + "\n\n" + prompt.lstrip()
+def inject_report_clause(prompt, task_id, round_number=None):
+    """Prepend the delivery clause; an existing generated clause is refreshed.
+
+    The clause now names `--task` and `--round`, so a prompt reused from an
+    earlier spawn must not keep the old ones: strip the generated first line and
+    write the current values.
+    """
+    clause = report_clause(task_id, round_number)
+    stripped = prompt.lstrip()
+    if stripped.startswith(REPORT_CLAUSE_MARK):
+        _, _, rest = stripped.partition("\n")
+        rest = rest.lstrip("\n")
+        if rest.strip() == "":
+            return clause
+        return clause + "\n\n" + rest
+    if REPORT_CLAUSE_MARK in stripped[:200]:
+        return stripped
+    return clause + "\n\n" + stripped
 
 
 def command_spawn(args):
     """Create a session through the host plugin, register it, deliver the prompt.
 
-    Exit codes: 0 success; 3 the host reported a spawn failure; 4 no result
-    before --timeout (host/plugin not draining); 5 the session never became
-    addressable (no session log for `register`).
+    Exit codes: 0 success; 1 usage / `--cwd` guard failure (task-book 【工作区】
+    mismatch or a missing directory); 3 the host reported a spawn failure; 4 no
+    result before --timeout (host/plugin not draining); 5 the session never
+    became addressable (no session log for `register`).
     """
     prompt = args.prompt
     if args.prompt_file is not None:
@@ -1040,16 +1631,75 @@ def command_spawn(args):
             prompt = handle.read()
     if prompt is None:
         raise SystemExit("--prompt or --prompt-file is required")
+    # T368: the task book's first 【工作区】 path is the only directory this
+    # worker may treat as its cwd. Compute it before any alias/card side effect.
+    guard_spawn_cwd(prompt, args.cwd, enabled=bool(getattr(args, "cwd_guard", True)))
 
-    task_id, task_source = derive_spawn_task_id(
-        getattr(args, "task", None), args.alias, args.title)
+    # 显式给了 --title 就用；`--title ""` 仍是用法错误（不偷偷补默认值）。
+    requested_title = getattr(args, "title", None)
+    if requested_title is not None:
+        requested_title = requested_title.strip()
+
+    try:
+        task_id, task_source = derive_spawn_task_id(
+            getattr(args, "task", None), args.alias, requested_title)
+    except ReportError as error:
+        # `--task` is normalised here, so a typo is a usage error: fail cleanly
+        # instead of raising a traceback out of `main`.
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "code": "usage/bad-task",
+                              "message": str(error)}, ensure_ascii=False, indent=2))
+        else:
+            print("spawn: %s" % error, file=sys.stderr)
+        return 1
+    if requested_title is None:
+        # P1-2: `--title` 必填。别名只作内部标识，绝不静默拿别名/占位标题顶替；
+        # 报错里给出按「卡片 > 任务书首句」现算的建议标题，复制即可用。
+        derived_title, title_source = derive_default_spawn_title(
+            task_id, prompt, (args.alias or "").strip().lower(), card_title_for_task(task_id))
+        message = ("缺少 --title：标题必须中文人类可读，别名 %s 只作内部标识。"
+                   "建议：--title \"%s\"（来源：%s）"
+                   % (args.alias, derived_title, title_source))
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "code": "usage/missing-title",
+                              "message": message, "suggestedTitle": derived_title,
+                              "suggestedTitleSource": title_source},
+                             ensure_ascii=False, indent=2))
+        else:
+            print("spawn: %s" % message, file=sys.stderr)
+        return 1
+    try:
+        args.title = validate_human_title(requested_title)
+    except SystemExit as error:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "code": "usage/bad-title",
+                              "message": str(error)}, ensure_ascii=False, indent=2))
+        else:
+            print("spawn: %s" % error, file=sys.stderr)
+        return 1
     # Only an operator-selected task (--task) or the `spawn t169` convention may
     # write a card. A title mention still feeds the clause, but must not rebind
     # or revive a card the user never pointed at.
     bind_task_id = card_bind_task_id(task_id, task_source)
     no_clause = bool(getattr(args, "no_report_clause", False))
+    # The reservation the FIRST attempt wrote (matched before any side effect):
+    # it names the worker the card had before that attempt and the round the
+    # attempt promised. Both are needed before the prompt is built, because the
+    # injected clause names the round — and `main()` reconciles (and deletes the
+    # record) before dispatching, so a retry may find nothing here.
+    reuse_session_id = (getattr(args, "reuse_session_id", None) or "").strip()
+    earlier = None
+    if reuse_session_id != "":
+        earlier = next((item for item in read_pending()
+                        if item.get("alias") == (args.alias or "").strip().lower()
+                        and item.get("sessionId") == reuse_session_id), None)
+    clause_round = (prospective_spawn_round(bind_task_id, reuse_session_id or None,
+                                            pending_entry=earlier)
+                    if bind_task_id is not None else None)
     if not no_clause:
-        prompt = inject_report_clause(prompt, task_id)
+        # A card-binding spawn opens a round; the clause names it so a fast
+        # worker's report cannot inherit the previous round's wake key.
+        prompt = inject_report_clause(prompt, task_id, clause_round if bind_task_id else None)
     clause = {
         "injected": not no_clause,
         "taskId": None if no_clause else (task_id or REPORT_CLAUSE_PLACEHOLDER),
@@ -1077,7 +1727,8 @@ def command_spawn(args):
     if args.dry_run:
         _reject_spawn_alias_conflict(load_targets(), request["alias"], request["sessionId"], args.force)
         payload = {"ok": True, "dryRun": True, "queue": SPAWN_QUEUE, "request": request,
-                   "reportClause": clause, "cardBinding": bind_task_id}
+                   "reportClause": clause, "cardBinding": bind_task_id,
+                   "cardRound": clause_round}
         if bind_task_id is not None:
             payload["card"] = {"taskId": bind_task_id, "action": "would-bind",
                                "workerSessionId": request["sessionId"]}
@@ -1105,12 +1756,30 @@ def command_spawn(args):
 
     # Reserve the alias before any host side effect: a concurrent spawn of the
     # same alias fails here instead of creating a second Session.
+    # A retry of the same reservation keeps the FIRST attempt's start time: the
+    # card write uses it to tell "a report landed while we were spawning" from
+    # "a previous round's card". Re-stamping it on the retry would make a report
+    # that landed in between look older than the attempt, and the bind would
+    # reset that report's status/round.
+    # `earlier` (the first attempt's reservation, if any) was read above so the
+    # clause round could use it; `request["alias"]`/`["sessionId"]` are the same
+    # normalized values, so no second lookup is needed here.
     spawn_started_at = iso_now()
+    if earlier is not None and isinstance(earlier.get("startedAt"), str):
+        spawn_started_at = earlier["startedAt"]
+    # Worker the card named BEFORE the first attempt: a retry may finish the
+    # binding only while the card still names it (never steal a rebound card).
+    if earlier is not None and "cardWorkerBefore" in earlier:
+        card_worker_before = earlier.get("cardWorkerBefore")
+    elif reuse_session_id != "":
+        # Retry without a pending record: the pre-spawn worker is unknown, so a
+        # bind must not assume the card still names it.
+        card_worker_before = None
+    else:
+        card_worker_before = card_worker_snapshot(bind_task_id) if bind_task_id else None
     previous, _ = register_alias(request["alias"], request["sessionId"], force=args.force)
     # A retry of the same reservation must roll back to the state before the
     # FIRST attempt, otherwise the reservation itself is restored as "old value".
-    earlier = next((item for item in read_pending()
-                    if item.get("alias") == request["alias"] and item.get("sessionId") == request["sessionId"]), None)
     if earlier is not None and "previous" in earlier:
         previous = earlier["previous"]
     try:
@@ -1119,7 +1788,17 @@ def command_spawn(args):
             "sessionId": request["sessionId"],
             "requestId": request["id"],
             "deadline": deadline,
+            "startedAt": spawn_started_at,
             "previous": previous,
+            "cardWorkerBefore": card_worker_before,
+            # Also the durable proof of WHAT to bind if the attempt's outcome is
+            # unknown: `main()` reconciles this record away before any retry (or
+            # any other command) runs, so reconcile must be able to finish the
+            # card binding without the operator replaying `spawn` (review R2-1).
+            "bindTaskId": bind_task_id,
+            "targetRound": clause_round,
+            "title": request["title"],
+            "workspace": request["cwd"],
         })
     except OSError:
         # The reservation cannot be tracked; drop it instead of leaving a dangling alias.
@@ -1157,16 +1836,16 @@ def command_spawn(args):
         # lost the receipt. Keep the alias; the printed retry is idempotent for
         # the same session id, so the operator can recover in place.
         if args.json:
-            print(json.dumps({"ok": False, "code": "wait/timeout", "message": message, "request": request},
+            print(json.dumps({"ok": False, "code": "wait/timeout", "message": message,
+                              "request": request, "cardBinding": bind_task_id,
+                              "retry": spawn_retry_command(request, bind_task_id, no_clause)},
                              ensure_ascii=False, indent=2))
         else:
             print("spawn: %s" % message, file=sys.stderr)
             print("  check: DSH is running with the rebuilt fleetcord plugin (spawn-queue support); "
                   "restart DSH once after deploy.", file=sys.stderr)
-            print("  retry (idempotent): fleetd spawn %s --cwd %s --title %s --prompt ... --reuse-session-id %s"
-                  % (request["alias"], shlex.quote(request["cwd"]), shlex.quote(request["title"]),
-                     request["sessionId"]),
-                  file=sys.stderr)
+            print("  retry (idempotent): %s"
+                  % spawn_retry_command(request, bind_task_id, no_clause), file=sys.stderr)
             print("  result unknown (the host may have delivered it): alias %s kept"
                   % request["alias"], file=sys.stderr)
         return 4
@@ -1176,15 +1855,47 @@ def command_spawn(args):
         message = result.get("message") or ""
         payload = _spawn_result_payload(request, result)
         payload["reportClause"] = clause
+        payload["cardBinding"] = bind_task_id
+        payload["cardRound"] = clause_round
+        payload["card"] = None
+        session_maybe = (payload["sessionId"]
+                         and code not in NOT_CREATED_CODES
+                         and code != "spawn/unsupported-host")
+        # A post-create failure (prompt, step timeout) leaves a real Session
+        # behind. Its card must be bound just like the success path, otherwise
+        # the worker runs while the board still shows an unbound card.
+        if (bind_task_id is not None and session_maybe
+                and wait_session_log(payload["sessionId"], args.address_timeout, args.poll)):
+            payload["card"], partial_warnings = apply_spawn_card_binding(
+                bind_task_id, payload["sessionId"], payload["title"], request["cwd"],
+                spawn_started_at=spawn_started_at,
+                retry_of=getattr(args, "reuse_session_id", None),
+                target_round=clause_round,
+                retry_previous_worker=card_worker_before)
+            for warning in partial_warnings:
+                print("spawn: card %s warning: %s" % (bind_task_id, warning), file=sys.stderr)
+            if not payload["card"].get("ok"):
+                print("spawn: the created Session was not bound to card %s: %s"
+                      % (bind_task_id, payload["card"].get("error")), file=sys.stderr)
+        payload["retry"] = spawn_retry_command(
+            dict(request, sessionId=payload["sessionId"] or request["sessionId"]),
+            bind_task_id, no_clause)
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print("spawn failed [%s]: %s" % (code, message), file=sys.stderr)
             if payload["sessionId"]:
                 print("  session id: %s" % payload["sessionId"], file=sys.stderr)
-            if code not in NOT_CREATED_CODES and code != "spawn/unsupported-host":
+            if session_maybe:
                 print("  a Session may exist: alias %s kept" % request["alias"], file=sys.stderr)
-                print("  reuse it: --reuse-session-id %s" % payload["sessionId"], file=sys.stderr)
+                card_info = payload.get("card") or {}
+                if card_info.get("ok"):
+                    print("  card:  " + describe_card_binding(
+                        card_info, payload["sessionId"] or request["sessionId"]),
+                        file=sys.stderr)
+                print("  retry (idempotent): %s" % payload["retry"], file=sys.stderr)
+            elif bind_task_id is not None:
+                print("  retry (idempotent): %s" % payload["retry"], file=sys.stderr)
         # Only codes that prove no Session was created may drop the reservation.
         if code in NOT_CREATED_CODES or code == "spawn/unsupported-host":
             if not rollback_alias_reservation(request["alias"], request["sessionId"], previous,
@@ -1208,25 +1919,48 @@ def command_spawn(args):
         message = "session %s was created but its log did not appear within %ds (%s)" % (
             session_id, args.address_timeout, SESSIONS,
         )
+        retry = spawn_retry_command(dict(request, sessionId=session_id),
+                                    bind_task_id, no_clause)
         if args.json:
             print(json.dumps({"ok": False, "code": "wait/not-addressable", "message": message,
-                              "request": request, "sessionId": session_id}, ensure_ascii=False, indent=2))
+                              "request": request, "sessionId": session_id,
+                              "cardBinding": bind_task_id, "retry": retry},
+                             ensure_ascii=False, indent=2))
         else:
             print("spawn: %s" % message, file=sys.stderr)
             print("  the prompt may still be accepted; alias %s kept" % request["alias"], file=sys.stderr)
             print("  register it manually once the log appears: fleetd register %s %s"
                   % (request["alias"], session_id), file=sys.stderr)
+            # The Session exists; replaying the spawn finishes alias + card once
+            # the log shows up, so the card binding is not silently lost here.
+            print("  or retry once the log appears: %s" % retry, file=sys.stderr)
         return 5
 
     payload = _spawn_result_payload(request, result)
     payload["reportClause"] = clause
-    # Which card this spawn may write (None = title-only mention, not bound).
+    # Which card this spawn may write (None = title-only mention, not bound),
+    # and the round its injected clause asks the worker to report.
     payload["cardBinding"] = bind_task_id
+    payload["cardRound"] = clause_round
     if not bind_alias(request["alias"], session_id, expected=request["sessionId"]):
         drop_pending(request["id"])
         payload["ok"] = False
         payload["code"] = "spawn/alias-not-bound"
         payload["message"] = "alias %s was rebound meanwhile; the Session was not registered" % request["alias"]
+        # The Session exists even though the alias belongs to someone else: the
+        # card binding does not depend on the alias, so bind BEFORE serialising so
+        # the JSON carries the same card/retry fields as the other exits.
+        if bind_task_id is not None:
+            payload["card"], card_warnings = apply_spawn_card_binding(
+                bind_task_id, session_id, payload["title"], request["cwd"],
+                spawn_started_at=spawn_started_at,
+                retry_of=getattr(args, "reuse_session_id", None),
+                target_round=clause_round,
+                retry_previous_worker=card_worker_before)
+            for warning in card_warnings:
+                print("spawn: card %s warning: %s" % (bind_task_id, warning), file=sys.stderr)
+        payload["retry"] = spawn_retry_command(dict(request, sessionId=session_id),
+                                               bind_task_id, no_clause)
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -1234,47 +1968,44 @@ def command_spawn(args):
                   % (session_id, request["alias"]), file=sys.stderr)
             print("  not registered; use the session id directly: fleetd send %s <task text>" % session_id,
                   file=sys.stderr)
+            if payload.get("card", {}) and payload["card"].get("ok"):
+                print("  card:  " + describe_card_binding(payload["card"], session_id),
+                      file=sys.stderr)
+            print("  retry (idempotent): %s" % payload["retry"], file=sys.stderr)
         return 3
-    reconcile_spawn_pending()
     # Bind the created Session to its card in the same success path as the alias:
     # the board opens `workerSessionId` on a card click, and a spawn that only
     # registered an alias left every new card pointing at the reporter instead.
+    # The card write runs BEFORE reconcile settles (and deletes) this attempt's
+    # reservation: reconcile would otherwise bind through its in-flight/retry
+    # branch and a re-spawn would never open its new round.
     if bind_task_id is not None:
-        try:
-            card_result = bind_spawn_card(
-                bind_task_id, session_id, title=payload["title"], workspace=request["cwd"],
-                spawn_started_at=spawn_started_at)
-        except (FleetdError, OSError) as error:
-            payload["card"] = {"ok": False, "taskId": bind_task_id, "error": str(error)}
-            print("spawn: Session created but card %s was not bound: %s" % (bind_task_id, error),
+        payload["card"], card_warnings = apply_spawn_card_binding(
+            bind_task_id, session_id, payload["title"], request["cwd"],
+            spawn_started_at=spawn_started_at,
+            retry_of=getattr(args, "reuse_session_id", None),
+            target_round=clause_round,
+            retry_previous_worker=card_worker_before)
+        for warning in card_warnings:
+            print("spawn: card %s warning: %s" % (bind_task_id, warning), file=sys.stderr)
+        if not payload["card"].get("ok"):
+            print("spawn: Session created but card %s was not bound: %s"
+                  % (bind_task_id, payload["card"].get("error")), file=sys.stderr)
+            # Retry the spawn instead of a `report --status running --force`:
+            # the latter would reopen a card whose report already landed.
+            print("  retry (idempotent): %s"
+                  % spawn_retry_command(dict(request, sessionId=session_id),
+                                        bind_task_id, no_clause), file=sys.stderr)
+        elif (payload["card"].get("workerRejected")
+              or (payload["card"].get("workerSessionId")
+                  and session_key(payload["card"]["workerSessionId"]) != session_key(session_id))):
+            print("spawn: card %s: %s"
+                  % (bind_task_id, describe_card_binding(payload["card"], session_id)),
                   file=sys.stderr)
-            print("  bind it later with: fleetd report --task %s --status running --worker %s "
-                  "--title %s --workspace %s --force"
-                  % (bind_task_id, session_id, shlex.quote(payload["title"]),
-                     shlex.quote(request["cwd"])), file=sys.stderr)
-        else:
-            card_warnings = list(card_result.get("warnings") or [])
-            payload["card"] = {
-                "ok": True,
-                "taskId": card_result["taskId"],
-                "created": card_result["created"],
-                "written": bool(card_result.get("written")),
-                "workerSessionId": card_result["task"].get("workerSessionId"),
-                "workerBound": bool(card_result.get("workerBound")),
-                "workerRejected": card_result.get("workerRejected"),
-                "changed": card_result["changed"],
-                "warnings": card_warnings,
-            }
-            for warning in card_warnings:
-                print("spawn: card %s warning: %s" % (bind_task_id, warning), file=sys.stderr)
-            current_worker = card_result["task"].get("workerSessionId") or ""
-            if card_result.get("workerRejected"):
-                print("spawn: card %s keeps no worker binding (%s): the host would clear it; "
-                      "the card still opens this Session through reporterSessionId"
-                      % (bind_task_id, card_result["workerRejected"]), file=sys.stderr)
-            elif current_worker != "" and session_key(current_worker) != session_key(session_id):
-                print("spawn: card %s keeps its existing worker %s (not re-pointed at %s)"
-                      % (bind_task_id, current_worker, session_id), file=sys.stderr)
+    # Settle this attempt's reservation only after its card is written: reconcile
+    # would otherwise bind through the retry branch before the success path can
+    # open the new round.
+    reconcile_spawn_pending()
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -1292,23 +2023,9 @@ def command_spawn(args):
                 print("  card:  none (task %s came from the title; pass --task %s to bind it)"
                       % (task_id, task_id))
         elif payload.get("card", {}).get("ok"):
-            card = payload["card"]
-            bound = card.get("workerSessionId") or ""
-            if card.get("workerRejected"):
-                print("  card:  %s has NO worker binding (%s)"
-                      % (card["taskId"], card["workerRejected"]))
-            elif bound != "" and session_key(bound) != session_key(session_id):
-                print("  card:  %s keeps its existing worker %s"
-                      % (card["taskId"], bound))
-            elif card.get("written"):
-                print("  card:  %s %s (workerSessionId=%s)"
-                      % ("created" if card["created"] else "updated",
-                         card["taskId"], bound or session_id))
-            else:
-                print("  card:  %s already bound to %s (left unchanged)"
-                      % (card["taskId"], bound or session_id))
+            print("  card:  " + describe_card_binding(payload["card"], session_id))
         else:
-            print("  card:  %s NOT bound (see the warning above)" % bind_task_id)
+            print("  card:  %s NOT bound (see the warning above)" % task_id)
         print("  registered in %s" % TARGETS_FILE)
         print("  next:  fleetd send %s <task text>" % request["alias"])
     return 0
@@ -1371,7 +2088,8 @@ def restore_report_fields_from_ledger(task, entry, note=True, evidence=True,
 
 def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
                       reporter=None, now_iso=None, authority_entry=None,
-                      spawn_started_at=None, commander=None, info=None):
+                      spawn_started_at=None, commander=None, info=None, retry_of=None,
+                      target_round=None, retry_previous_worker=None):
     """Merge one spawn binding into `state["tasks"]`; returns (task, before, changed).
 
     Only binding-owned fields are written: `workerSessionId`, `status` and
@@ -1407,6 +2125,9 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
         restore_report_fields_from_ledger(task, authority_entry)
     previous_worker = ""
     in_flight = False
+    # A report that landed AFTER this attempt started is the freshest truth
+    # about the card; opening a round on top of it would throw that report away.
+    report_landed_after_start = False
     if before is not None:
         raw_worker = before.get("workerSessionId")
         previous_worker = raw_worker.strip() if isinstance(raw_worker, str) else ""
@@ -1421,18 +2142,61 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
                 and updated.endswith("Z") and spawn_started_at.endswith("Z")
                 and updated > spawn_started_at):
             in_flight = True
-
-    def bind_worker():
-        """Write the binding only when the host would keep it; returns the reason."""
-        rejection = worker_bind_rejection(session_id, task, commander=commander)
-        if rejection is not None:
-            return rejection
-        task["workerSessionId"] = session_id
-        return None
+            report_landed_after_start = True
+        # A retry of the SAME Session cannot be a different worker's card: the
+        # report that landed in between has no worker binding yet, so fill it
+        # instead of opening a new round. `spawn-pending` is not enough here --
+        # reconcile_spawn_pending() drops it as soon as the session log exists.
+        # ANY retry of the reserved Session is in flight: `spawn-pending` is gone
+        # once reconcile sees the log, so the first attempt's start time cannot be
+        # trusted. Keeping the retry in flight means a card another worker bound
+        # after attempt 1 is left alone.
+        if (isinstance(retry_of, str) and retry_of.strip() != ""
+                and session_key(retry_of.strip()) == session_key(session_id)):
+            in_flight = True
 
     clean_title = title.strip() if isinstance(title, str) else ""
-    rejected = None
+    # Decide the binding BEFORE any card mutation. The rejection rule depends on
+    # the reporter this call would write, so probe with the prospective reporter:
+    # a rejected binding must leave the card Byte-for-byte as it was (no title,
+    # workspace, reporter, status or round change) instead of half-applying.
+    probe = dict(task)
+    if not (isinstance(probe.get("reporterSessionId"), str)
+            and probe["reporterSessionId"].strip()):
+        # An existing reporter is provenance (who reported), never overwritten;
+        # only a card without one gets the spawning console.
+        if isinstance(reporter, str) and reporter.strip() != "":
+            probe["reporterSessionId"] = reporter.strip()
+    rejected = worker_bind_rejection(session_id, probe, commander=commander)
+    probe_reporter = probe.get("reporterSessionId")
+    if (rejected == "worker-is-reporter" and existing is not None
+            and isinstance(probe_reporter, str) and probe_reporter.strip() != ""
+            and session_key(probe_reporter.strip()) == session_key(session_id)):
+        # The worker reported before this bind wrote the card, so the card's
+        # reporter IS this Session. The host would blank worker == reporter:
+        # keep a different reporter instead of giving up the binding.
+        candidates = [(before or {}).get("reporterSessionId"), commander]
+        fallback = next((item.strip() for item in candidates
+                         if isinstance(item, str) and item.strip() != ""
+                         and session_key(item.strip()) != session_key(session_id)), None)
+        if fallback is not None:
+            probe["reporterSessionId"] = fallback
+            rejected = worker_bind_rejection(session_id, probe, commander=commander)
+            if rejected is None:
+                reporter = fallback
     bound_now = False
+    if rejected is not None:
+        # Nothing to write: report the reason and keep whatever the card had.
+        if info is not None:
+            info["workerRejected"] = rejected
+            info["workerBound"] = False
+            info["workerSessionId"] = (before or {}).get("workerSessionId") or ""
+        return (task if existing is not None else {"id": task_id}), before, []
+
+    def bind_worker():
+        """Write the binding; the legality probe already passed."""
+        task["workerSessionId"] = session_id
+
     if existing is None:
         task["title"] = clean_title or task_id
         task["workspace"] = workspace or ""
@@ -1442,9 +2206,8 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
         task["status"] = "running"
         if isinstance(reporter, str) and reporter.strip() != "":
             task["reporterSessionId"] = reporter.strip()
-        rejected = bind_worker()
-        bound_now = rejected is None
-        task.setdefault("workerSessionId", "")
+        bind_worker()
+        bound_now = True
         task["updatedAt"] = now_iso
     elif in_flight:
         # A report (or the same Session's earlier bind) landed first: keep its
@@ -1453,22 +2216,129 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
             if isinstance(reporter, str) and reporter.strip() != "":
                 task["reporterSessionId"] = reporter.strip()
                 task["updatedAt"] = now_iso
-        if previous_worker == "" and not task.get("workerSessionId"):
-            rejected = bind_worker()
-            bound_now = rejected is None
-            if bound_now:
-                task["updatedAt"] = now_iso
+        # A report that landed while we were spawning may be OUR worker's (same
+        # round). Then the card still names the PREVIOUS worker: take the new one
+        # and keep the report's status/note/marks. A card pushed past our round
+        # by another writer keeps its foreign worker.
+        try:
+            card_round = int(task.get("round") or 0)
+        except (TypeError, ValueError):
+            card_round = 0
+        same_round = (isinstance(target_round, int) and target_round > 0
+                      and card_round == target_round)
+        is_retry = (isinstance(retry_of, str) and retry_of.strip() != ""
+                    and session_key(retry_of.strip()) == session_key(session_id))
+        recorded = (retry_previous_worker.strip()
+                    if isinstance(retry_previous_worker, str) else "")
+        still_pre_spawn_worker = (bool(recorded)
+                                  and session_key(recorded) == session_key(previous_worker))
+        # Did a report already OPEN a round after this attempt began? Then the
+        # round the attempt promised exists and must keep its status/marks.
+        started = before.get("roundStartedAt")
+        round_opened_after_start = (
+            isinstance(started, str) and isinstance(spawn_started_at, str)
+            and started.endswith("Z") and spawn_started_at.endswith("Z")
+            and started > spawn_started_at)
+        # Which round this bind opens, if any. A resumed attempt that never
+        # reached the round it promised must open it NOW: its clause already
+        # told the worker to report `--round N+1` (review R2-2). A reservation
+        # written before `targetRound` existed falls back to the next round, but
+        # only when the card has not opened one since the attempt started.
+        opens_round = None
+        if isinstance(target_round, int) and target_round > 0:
+            if target_round == card_round + 1:
+                opens_round = target_round
+        elif is_retry and card_round > 0 and not round_opened_after_start:
+            opens_round = card_round + 1
+        # A RETRY of the same reserved Session runs when the first attempt could
+        # not finish. Only rebind when the card still names the worker recorded
+        # BEFORE that first attempt: a card another writer rebound meanwhile, or
+        # one pushed past this attempt's round, keeps its foreign worker.
+        if is_retry:
+            should_rebind = (still_pre_spawn_worker
+                             and (not isinstance(target_round, int)
+                                  or target_round >= card_round))
+        else:
+            # A fresh spawn may only replace the worker it saw BEFORE the
+            # attempt. Two overlapping spawns both compute the same target round;
+            # the first one binds its Session, and without this guard the second
+            # one (same_round) would steal the card from a worker that is still
+            # running (review R4-2). A card another writer rebound keeps its
+            # worker, exactly like the retry branch above.
+            should_rebind = same_round and still_pre_spawn_worker
+        if (should_rebind and previous_worker != ""
+                and session_key(previous_worker) != session_key(session_id)):
+            task["workerSessionId"] = session_id
+            if opens_round is not None:
+                # The attempt promised a NEW round: give it the same reset the
+                # re-spawn branch below applies, or the worker's `--round N+1`
+                # report would land on a card still showing the previous round.
+                clear_stale_card_marks(task)
+                task["status"] = "running"
+                task["round"] = opens_round
+                task["roundStartedAt"] = now_iso
+                task.pop("waiting_on", None)
+            elif not isinstance(task.get("roundStartedAt"), str):
+                task["roundStartedAt"] = now_iso
+            # Same ownership marker the fill-missing branch writes: the 200-card
+            # cap must not evict a card this spawn just rebound.
+            if not isinstance(task.get("source"), str) or task.get("source") == "":
+                task["source"] = SPAWN_CARD_SOURCE
+            bound_now = True
+            task["updatedAt"] = now_iso
+        elif previous_worker == "" and not task.get("workerSessionId"):
+            # An UNBOUND card has no pre-spawn worker to compare, so it lands
+            # here. The round the attempt promised must still be opened: the
+            # injected clause already told the worker to report `--round N+1`
+            # (review R3-2). Writing only the worker left the card on the old
+            # round with its old status, and a worker that reports through chat
+            # (or with --no-report-clause) never repaired it. The one exception
+            # is a report that landed AFTER this attempt started: that report is
+            # newer than the promise, so its status/round wins (same rule as the
+            # in-flight rebind path above).
+            bind_worker()
+            bound_now = True
+            if opens_round is not None and not report_landed_after_start:
+                clear_stale_card_marks(task)
+                task["status"] = "running"
+                task["round"] = opens_round
+                task["roundStartedAt"] = now_iso
+                task.pop("waiting_on", None)
+            elif same_round and not isinstance(task.get("roundStartedAt"), str):
+                task["roundStartedAt"] = now_iso
+        if bound_now:
+            # The card may name this Session as its reporter (it reported before
+            # we wrote the card); move the reporter aside so the host keeps the
+            # binding we just wrote.
+            current_reporter = task.get("reporterSessionId")
+            if (isinstance(reporter, str) and reporter.strip() != ""
+                    and session_key(reporter.strip()) != session_key(session_id)
+                    and isinstance(current_reporter, str)
+                    and current_reporter.strip() != ""
+                    and session_key(current_reporter.strip()) == session_key(session_id)):
+                task["reporterSessionId"] = reporter.strip()
+            # A report that landed during the spawn may have built the card
+            # without any fleetd marker; without one, a later parse pass at the
+            # 200-card cap would evict the card this bind just filled.
+            if not isinstance(task.get("source"), str) or task.get("source") == "":
+                task["source"] = SPAWN_CARD_SOURCE
+            task["updatedAt"] = now_iso
     else:
         if clean_title != "":
             task["title"] = clean_title
         if isinstance(workspace, str) and workspace.strip() != "":
             task["workspace"] = workspace
+        if not (isinstance(task.get("reporterSessionId"), str)
+                and task["reporterSessionId"].strip()):
+            if isinstance(reporter, str) and reporter.strip() != "":
+                task["reporterSessionId"] = reporter.strip()
+        # The rejected case returned above, so this branch only runs for a
+        # binding the host will keep.
         clear_stale_card_marks(task)
         task["status"] = "running"
         # A re-spawn opens a NEW round. The commander wake-up is deduped on
-        # `taskId:round`, and the injected report clause carries no --round, so
-        # keeping the old round would reuse a key that was already `sent` and the
-        # new round's completion would never wake the commander.
+        # `taskId:round`; the injected clause now names this round, and keeping
+        # the old one would still let a late report reuse a `sent` key.
         try:
             previous_round = int(before.get("round") or 0)
         except (TypeError, ValueError):
@@ -1476,14 +2346,17 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
         task["round"] = previous_round + 1
         # `waiting_on` is routing state for the PREVIOUS round: a card that was
         # waiting on the user would otherwise be classified as ask_user while a
-        # fresh worker is running. The in-flight branch keeps it (a report that
-        # landed already owns this round).
+        # fresh worker is running. The in-flight branch keeps it.
         task.pop("waiting_on", None)
-        if isinstance(reporter, str) and reporter.strip() != "":
-            task["reporterSessionId"] = reporter.strip()
-        rejected = bind_worker()
-        bound_now = rejected is None
-        task.setdefault("workerSessionId", "")
+        # Lets the parser tell a round-less block from the previous round apart.
+        task["roundStartedAt"] = now_iso
+        bind_worker()
+        bound_now = True
+        # A rebound chat card becomes fleetd-written: the 200-card cap must not
+        # evict a card this tool just bound. `fleetd-report` stays authoritative
+        # (a report card keeps its marker), so chat reports are unaffected here.
+        if not isinstance(task.get("source"), str) or task.get("source") == "":
+            task["source"] = SPAWN_CARD_SOURCE
         task["updatedAt"] = now_iso
     if info is not None:
         info["workerRejected"] = rejected
@@ -1495,11 +2368,14 @@ def spawn_card_update(state, task_id, session_id, title=None, workspace=None,
 
 
 def bind_spawn_card(task_id, session_id, title=None, workspace=None, reporter=None,
-                    lock_timeout=None, spawn_started_at=None):
+                    lock_timeout=None, spawn_started_at=None, retry_of=None,
+                    target_round=None, retry_previous_worker=None):
     """Read-modify-write the spawn card under `state.lock`; returns a result dict.
 
-    `reporter` defaults to `state.commanderSessionId` (the console that ran
-    `spawn`). `spawn_started_at` is the ISO timestamp taken when `spawn` began:
+    `reporter` defaults to `$DSH_SESSION_ID` (the console that ran `spawn`) and
+    falls back to `state.commanderSessionId` when the host injected no id
+    (T379: the spawner, not necessarily the commander, is the reporter).
+    `spawn_started_at` is the ISO timestamp taken when `spawn` began:
     a card updated after it (or already naming this Session) is treated as a
     report that landed while the host was prompting the worker, so the bind does
     not reset it. A card write failure must not turn a created Session into a
@@ -1525,17 +2401,21 @@ def bind_spawn_card(task_id, session_id, title=None, workspace=None, reporter=No
             commander = state.get("commanderSessionId")
             resolved_reporter = reporter
             if resolved_reporter is None:
-                resolved_reporter = commander
+                # T379: the spawning session first, the commander as fallback.
+                resolved_reporter = default_reporter(commander)
             task, before, changed = spawn_card_update(
                 state, task_id, session_id, title=title, workspace=workspace,
                 reporter=resolved_reporter, now_iso=now_iso,
                 authority_entry=load_report_authority().get(task_id),
                 spawn_started_at=spawn_started_at, commander=commander, info=info,
+                retry_of=retry_of, target_round=target_round,
+                retry_previous_worker=retry_previous_worker,
             )
             result = {
                 "ok": True,
                 "taskId": task["id"],
-                "created": before is None,
+                # A rejected binding returns changed=[] without writing a card.
+                "created": before is None and bool(changed),
                 "changed": changed,
                 "before": before,
                 "task": task,
@@ -1548,18 +2428,23 @@ def bind_spawn_card(task_id, session_id, title=None, workspace=None, reporter=No
                 "workerSessionId": info.get("workerSessionId") or "",
             }
 
-            def reanchor():
-                """Point the ledger at the card, but only for a real fleetd write.
+            # Ownership is decided on the OLD card: after this write the card's
+            # updatedAt no longer matches the old ledger, so asking the NEW card
+            # would answer "not report-owned" precisely when it WAS.
+            old_entry = load_report_authority().get(task_id)
+            was_report_owned = (before is not None
+                                and (before.get("source") == "fleetd-report"
+                                     or report_authority_covers(old_entry, before)))
 
-                Claiming ownership of a card this spawn did not bind would make
-                chat reports skip it (the card would stop tracking its own
-                status/note), so an unbound or foreign-worker card keeps whatever
-                ownership it already had.
+            def reanchor():
+                """Re-point the ledger at the card, only if it was report-owned.
+
+                A fresh spawn card must NOT gain report authority here: that would
+                make parse-reports skip it before any report exists (notably in
+                --no-report-clause mode). A report card being re-spawned keeps its
+                proof even after the host drops `source`.
                 """
-                if not (info.get("workerBound")
-                        or task.get("source") in ("fleetd-report", SPAWN_CARD_SOURCE)):
-                    return
-                if report_authority_covers(load_report_authority().get(task_id), task):
+                if not was_report_owned:
                     return
                 remember_report_authority(task_id, task.get("updatedAt") or now_iso,
                                           state["tasks"], warnings, task)
@@ -1735,7 +2620,11 @@ def run_worker_backfill(targets, dry_run=True, lock_timeout=None):
     whether the caller's snapshot was stale.
     """
     timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
-    with file_lock(state_lock_path(), timeout=timeout):
+    # Hold the alias lock across read -> plan -> state write: `register`/`spawn`
+    # only take this lock, so re-reading inside `state.lock` alone still lets a
+    # concurrent re-point slip in. spawn never holds both at once (no deadlock).
+    with file_lock(TARGETS_FILE + ".lock", timeout=timeout), \
+            file_lock(state_lock_path(), timeout=timeout):
         for attempt in range(1, REPORT_WRITE_ATTEMPTS + 1):
             raw_before = _read_state_bytes()
             state = _decode_state(raw_before)
@@ -1778,6 +2667,8 @@ def run_worker_backfill(targets, dry_run=True, lock_timeout=None):
                 if replacement is None:
                     continue
                 task["workerSessionId"] = replacement
+                if not isinstance(task.get("source"), str) or task.get("source") == "":
+                    task["source"] = SPAWN_CARD_SOURCE
                 applied += 1
             result["applied"] = applied
             result["after"] = {"cards": cards,
@@ -1997,6 +2888,48 @@ def assistant_message_text(event):
     return "\n".join(parts) if parts else None
 
 
+def report_reporter_for(worker, emitter, existing):
+    """Reporter to store on the card so `worker` survives the host sanitizer.
+
+    A report emitted BY the bound worker (or `report --reporter <worker>`) would
+    otherwise carry `worker == reporter`, which both this tool's `valid_worker`
+    and the host's `sanitizeTaskBindings` blank — silently dropping the binding
+    and, with it, the commander wake-up. When the report did not explicitly
+    rebind the worker, keep the card's previous reporter instead.
+    """
+    if not isinstance(worker, str) or worker.strip() == "":
+        return emitter
+    # NOTE: an explicit 会话 line naming the emitting session is still
+    # worker == reporter; the host would blank it, so keep the previous reporter.
+
+    if not isinstance(emitter, str) or emitter.strip() == "":
+        return emitter
+    if session_key(worker) != session_key(emitter):
+        return emitter
+    previous = existing.get("reporterSessionId") if isinstance(existing, dict) else None
+    if (isinstance(previous, str) and previous.strip() != ""
+            and session_key(previous.strip()) != session_key(worker)):
+        return previous.strip()
+    return emitter
+
+
+def clamp_round(value, existing):
+    """Rounds are monotonic: a stale block must not move a card backwards."""
+    try:
+        parsed = int(value) if value is not None else None
+    except (TypeError, ValueError):
+        parsed = None
+    try:
+        current = int(existing.get("round") or 0) if isinstance(existing, dict) else 0
+    except (TypeError, ValueError):
+        current = 0
+    if parsed is None:
+        return current if current > 0 else 1
+    if parsed < 1:
+        return max(1, current)
+    return max(parsed, current)
+
+
 def upsert_reports(tasks, reports, session_id, now_iso, event_seq=None, index=None, stats=None,
                    respect_reported=True, authority=None):
     """Upsert parsed reports into the task table (host-compatible semantics).
@@ -2022,9 +2955,9 @@ def upsert_reports(tasks, reports, session_id, now_iso, event_seq=None, index=No
     for report in reports:
         task_id = report["taskId"]
         existing = by_id.get(task_id)
-        # One predicate for both fleetd writers: `report` and `spawn` own their
-        # cards, so a chat block may neither overwrite one nor (via the cap
-        # below) evict one.
+        # Only an EXPLICIT `report` blocks a chat block here. spawn-bound cards
+        # stay chat-reportable (that is often their only summary); the 200-card
+        # cap below protects both kinds via `fleetd_owned_task`.
         if respect_reported and existing is not None and report_owned_task(existing, authority):
             if stats is not None:
                 stats["skipped_report_source"] = stats.get("skipped_report_source", 0) + 1
@@ -2042,10 +2975,44 @@ def upsert_reports(tasks, reports, session_id, now_iso, event_seq=None, index=No
             seq_map = dict(existing["lastEventSeqBySession"])
         if event_seq is not None:
             seq_map[session_id] = event_seq
-        existing_round = existing.get("round") if existing is not None else None
-        round_value = report.get("round")
-        if round_value is None:
-            round_value = existing_round if existing_round is not None else 1
+        # A block for an OLDER round belongs to the previous worker: applying it
+        # would let it complete or rebind a round the operator just re-spawned.
+        # Quarantine it instead of clamping-and-applying.
+        parsed_round = report.get("round")
+        current_round = 0
+        if isinstance(existing, dict):
+            try:
+                current_round = int(existing.get("round") or 0)
+            except (TypeError, ValueError):
+                current_round = 0
+        round_started = existing.get("roundStartedAt") if isinstance(existing, dict) else None
+        stale_by_round = (parsed_round is not None and current_round > 0
+                          and int(parsed_round) < current_round)
+        # A block with NO round that predates the round start belongs to the
+        # previous worker just as well: the spawn stamped when its round opened.
+        stale_by_time = (parsed_round is None and isinstance(round_started, str)
+                         and round_started.endswith("Z") and isinstance(now_iso, str)
+                         and now_iso.endswith("Z") and now_iso < round_started)
+        # Generation guard: once a round is open with a bound worker, only that
+        # worker's blocks belong to it. A round-less block from any other session
+        # is the previous worker finishing late (its event time is necessarily
+        # AFTER roundStartedAt, so time alone cannot tell).
+        stale_by_worker = False
+        card_worker = existing.get("workerSessionId") if isinstance(existing, dict) else ""
+        if (parsed_round is None and isinstance(round_started, str)
+                and isinstance(card_worker, str) and card_worker.strip() != ""
+                and session_key(session_id) != session_key(card_worker.strip())):
+            explicit_worker = report.get("workerSessionId")
+            if not (isinstance(explicit_worker, str) and explicit_worker.strip() != ""
+                    and session_key(explicit_worker.strip()) == session_key(card_worker.strip())):
+                stale_by_worker = True
+        if stale_by_round or stale_by_time or stale_by_worker:
+            if stats is not None:
+                stats["skipped_stale_round"] = stats.get("skipped_stale_round", 0) + 1
+            continue
+        # Rounds are monotonic here too: a stale chat block (a copied 第 N 轮)
+        # must not move a fresh spawn card backwards and reuse a sent wake key.
+        round_value = clamp_round(report.get("round"), existing)
         worker = (
             report.get("workerSessionId")
             or (existing.get("workerSessionId") if existing is not None else "")
@@ -2054,27 +3021,58 @@ def upsert_reports(tasks, reports, session_id, now_iso, event_seq=None, index=No
         # The report's 会话 line is the only authority, but a wrong/deleted id
         # must not become a dead jump target: blank it here, and the state-level
         # sanitize pass below covers ids already stored by older writers.
+        reporter_for_card = report_reporter_for(worker, session_id, existing)
         if index is not None:
-            if not valid_worker(worker, reporter=session_id, index=index):
+            if not valid_worker(worker, reporter=reporter_for_card, index=index):
                 worker = ""
             else:
                 # Store the spelling the session snapshot actually uses.
                 worker = index.get(session_key(worker)) or worker
-        task = {
+        # Rebuild from the EXISTING card and overwrite only the fields a chat
+        # block owns (the same set `report_task_update` writes for an explicit
+        # report). Rebuilding from a fixed dict used to drop everything else:
+        # review evidence (R3-3), archivedAt/userConfirmedAt, owner/next_action,
+        # objects, lastBeat* (R4-1). A chat block is a summary, not a lifecycle
+        # event, so the round-scoped marks stay untouched here; only `report`,
+        # archive/restore and gc change them.
+        task = dict(existing) if isinstance(existing, dict) else {}
+        task.update({
             "id": task_id,
             "title": report["title"],
             "workspace": (existing.get("workspace") if existing is not None else "") or "",
             # A report's emitter is normally the commander; only an explicit
             # 会话 field (or a previous binding) sets the worker.
             "workerSessionId": worker,
-            "reporterSessionId": session_id,
+            "reporterSessionId": reporter_for_card,
             "status": report["status"],
             "round": round_value,
             "updatedAt": now_iso,
             "acceptance": dict(report["acceptance"]),
-        }
+        })
         if seq_map:
             task["lastEventSeqBySession"] = seq_map
+        # Keep the fleetd ownership marker: a chat summary updates the card, but
+        # it must not erase "fleetd wrote this" (the 200-card cap protects it, and
+        # a spawn card stays chat-reportable because report_owned_task only counts
+        # explicit reports).
+        # `--overwrite-reported` deliberately restores the legacy writer: that
+        # pass owns the card again, so the report marker must vanish (otherwise
+        # the next normal scan would keep skipping the card).
+        existing_source = existing.get("source") if isinstance(existing, dict) else None
+        # The round start is the only way to tell a round-less block from the
+        # PREVIOUS round apart; a rebuild must not drop it.
+        if isinstance(existing, dict) and isinstance(existing.get("roundStartedAt"), str):
+            task["roundStartedAt"] = existing["roundStartedAt"]
+        if current_round > 0 and round_value > current_round:
+            # A chat block that opens a new round starts it now.
+            task["roundStartedAt"] = now_iso
+        if respect_reported and isinstance(existing_source, str) and existing_source in (
+                "fleetd-report", SPAWN_CARD_SOURCE):
+            task["source"] = existing_source
+        else:
+            # `--overwrite-reported` owns the card again, and a foreign/absent
+            # marker must not survive a rebuild either.
+            task.pop("source", None)
         by_id[task_id] = task
     ordered = sorted(by_id.values(), key=lambda item: str(item.get("id", "")))
     if not respect_reported:
@@ -2088,7 +3086,7 @@ def upsert_reports(tasks, reports, session_id, now_iso, event_seq=None, index=No
     report_owned = []
     parsed = []
     for task in ordered:
-        (report_owned if report_owned_task(task, authority) else parsed).append(task)
+        (report_owned if fleetd_owned_task(task, authority) else parsed).append(task)
     return sorted(report_owned + parsed[:200], key=lambda item: str(item.get("id", "")))
 
 
@@ -2361,14 +3359,14 @@ def apply_report_events(events, attempts=5, respect_reported=True):
     items = [event for event in events if event.get("reports")]
     if not items:
         return {"written": False, "tasks": None, "attempts": 0, "skipped_report_source": 0,
-                "notified": 0}
+                "skipped_stale_round": 0, "notified": 0}
     with file_lock(state_lock_path(), timeout=10.0):
         index = session_dir_index()
         # One ledger read per apply pass: `report` cannot write it while we hold
         # state.lock, so re-reading it per event only extends the lock hold time.
         authority = load_report_authority() if respect_reported else {}
         for attempt in range(1, attempts + 1):
-            stats = {"skipped_report_source": 0}
+            stats = {"skipped_report_source": 0, "skipped_stale_round": 0}
             raw_before = _read_state_bytes()
             state = _decode_state(raw_before)
             tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
@@ -2389,7 +3387,9 @@ def apply_report_events(events, attempts=5, respect_reported=True):
                                       index=index)
             if new_tasks == tasks and not repaired and state.get("version") == 2:
                 return {"written": False, "tasks": tasks, "attempts": attempt,
-                        "skipped_report_source": stats["skipped_report_source"], "notified": 0}
+                        "skipped_report_source": stats["skipped_report_source"],
+                        "skipped_stale_round": stats["skipped_stale_round"],
+                        "notified": 0}
             state["version"] = 2
             state["tasks"] = new_tasks
             state["updatedAt"] = iso_now()
@@ -2421,6 +3421,7 @@ def apply_report_events(events, attempts=5, respect_reported=True):
                 retry_pending_notifications(tasks=new_tasks, commander_session_id=commander)
                 return {"written": True, "tasks": new_tasks, "attempts": attempt,
                         "skipped_report_source": stats["skipped_report_source"],
+                        "skipped_stale_round": stats["skipped_stale_round"],
                         "notified": notified}
             # A lock-unaware writer (the DSH host) changed state.json between
             # our read and rename; retry on top of the new content.
@@ -2663,6 +3664,40 @@ def merge_report_evidence(existing, paths, now_iso, strict_evidence, warnings):
     return entries
 
 
+# T379: the session id the DSH host injects into every tool process it starts.
+REPORTER_ENV = "DSH_SESSION_ID"
+
+
+def injected_session_id(env=None):
+    """`$DSH_SESSION_ID` when it names a session, else None (T379).
+
+    Only a `session-…` value is trusted: an empty string, a placeholder or a
+    stray value from some other tool must not become a card's reporter.
+    """
+    source = os.environ if env is None else env
+    value = source.get(REPORTER_ENV)
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value.startswith("session-") or len(value) == len("session-"):
+        return None
+    return value
+
+
+def default_reporter(commander, env=None):
+    """Reporter when `--reporter` is absent: `$DSH_SESSION_ID` > commander (T379).
+
+    The injected id names the session that actually ran the command, so a
+    worker's report is attributed to the worker and the commander wake-up
+    survives. The commander stays the fallback for callers without the variable
+    (scheduled tasks, old scripts, an older host), which is the pre-T379
+    behaviour. Self-writes still end as `skipped/self` in `notify_report`
+    because both ids then resolve to the same session.
+    """
+    injected = injected_session_id(env)
+    return commander if injected is None else injected
+
+
 def report_task_update(state, task_id, status, title=None, acceptance=None, note=None,
                        evidence=None, worker=None, round_number=None, reporter=None,
                        force=False, strict_evidence=False, index=None, now_iso=None,
@@ -2678,7 +3713,8 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
     warnings = warnings if warnings is not None else []
     normalized = normalize_report_status(status)
     if reporter is None:
-        reporter = state.get("commanderSessionId")
+        # T379: the injected session first, the commander only as a fallback.
+        reporter = default_reporter(state.get("commanderSessionId"))
     if not isinstance(reporter, str) or reporter.strip() == "":
         raise ReportError(
             "--reporter is required: state.json has no commanderSessionId (pass --reporter SESSION)")
@@ -2691,7 +3727,24 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
             existing = task
             break
     before = dict(existing) if existing is not None else None
-    if existing is not None:
+    # A report for an OLDER round belongs to the previous worker: it may only
+    # merge informational fields, so it must not trip the revive guard either.
+    # Only an EXPLICITLY smaller --round is stale: a round-less `fleetd report`
+    # is operator intent for the card's CURRENT round and must land (including
+    # `--worker ""` to unbind), even when another worker opened that round.
+    stale_round = False
+    if round_number is not None and existing is not None:
+        try:
+            given_round = int(str(round_number).strip())
+        except (TypeError, ValueError):
+            given_round = None
+        try:
+            current_round = int((existing or {}).get("round") or 0)
+        except (TypeError, ValueError):
+            current_round = 0
+        if given_round is not None and current_round > 0 and given_round < current_round:
+            stale_round = True
+    if existing is not None and not stale_round:
         previous = existing.get("status")
         if (previous in REPORT_TERMINAL_STATUSES and normalized in REPORT_REVIVE_STATUSES
                 and not force):
@@ -2721,7 +3774,30 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
     if existing is None:
         task.setdefault("workspace", "")
         task.setdefault("workerSessionId", "")
-    if acceptance is not None:
+    # Round FIRST: a report that names an OLDER round belongs to the previous
+    # worker, so it must not write status/acceptance/worker/reporter — that would
+    # let a stale report complete or rebind the round just re-spawned. Rounds are
+    # monotonic; informational fields (title/note/evidence) still land.
+    if round_number is not None:
+        try:
+            value = int(str(round_number).strip())
+        except (TypeError, ValueError):
+            raise ReportError("--round must be a positive integer, got %r" % (round_number,))
+        if value < 1:
+            raise ReportError("--round must be a positive integer, got %r" % (round_number,))
+        try:
+            current = int((existing or {}).get("round") or 0)
+        except (TypeError, ValueError):
+            current = 0
+        stale_round = current > 0 and value < current
+        if value > current:
+            # A report opening a new round starts that round now: the time-based
+            # stale guard for round-less blocks measures from here.
+            task["roundStartedAt"] = now_iso
+        task["round"] = max(value, current)
+    elif existing is None:
+        task["round"] = 1
+    if acceptance is not None and not stale_round:
         task["acceptance"] = parse_report_acceptance(acceptance)
     elif existing is None:
         task["acceptance"] = {"passed": 0, "failed": 0}
@@ -2732,36 +3808,49 @@ def report_task_update(state, task_id, status, title=None, acceptance=None, note
         task["evidence"] = merge_report_evidence(
             task.get("evidence") if isinstance(task.get("evidence"), list) else None,
             evidence, now_iso, strict_evidence, warnings)
-    if worker is not None:
+    if worker is not None and not stale_round:
         task["workerSessionId"] = resolve_report_worker(
             worker, reporter, index, commander=state.get("commanderSessionId"))
     if objects is not None:
         task["objects"] = normalize_report_objects(task.get("objects"), objects)
     if workspace is not None:
         task["workspace"] = workspace
-    if waiting_on is not None:
+    if waiting_on is not None and not stale_round:
         if waiting_on == "":
             task.pop("waiting_on", None)
         else:
             task["waiting_on"] = waiting_on
-    if round_number is not None:
-        try:
-            value = int(str(round_number).strip())
-        except (TypeError, ValueError):
-            raise ReportError("--round must be a positive integer, got %r" % (round_number,))
-        if value < 1:
-            raise ReportError("--round must be a positive integer, got %r" % (round_number,))
-        task["round"] = value
-    elif existing is None:
-        task["round"] = 1
-    task["status"] = normalized
-    task["reporterSessionId"] = reporter
-    task["source"] = "fleetd-report"
-    task["reportedAt"] = now_iso
-    task["updatedAt"] = now_iso
-    # A new report is a new output/round: an earlier user confirmation, a 24h
-    # archive fold and gc's "nothing moved" marks all belong to the old round.
-    clear_stale_card_marks(task)
+    if stale_round:
+        # Keep the card's round/status/acceptance/worker/reporter as they were.
+        task["status"] = (before or {}).get("status") or task.get("status") or normalized
+        for keep in ("acceptance", "workerSessionId", "reporterSessionId", "round"):
+            if before is not None and keep in before:
+                task[keep] = before[keep]
+    else:
+        task["status"] = normalized
+        task["reporterSessionId"] = reporter
+        # A worker reporting its own card would carry worker == reporter, which the
+        # host's sanitizeTaskBindings blanks; keep the previous reporter so the
+        # binding (and the commander wake-up) survives.
+        existing_worker = (before or {}).get("workerSessionId") if before else ""
+        if (isinstance(existing_worker, str) and existing_worker.strip() != ""
+                and session_key(existing_worker.strip()) == session_key(reporter)):
+            previous_reporter = (before or {}).get("reporterSessionId")
+            if (isinstance(previous_reporter, str) and previous_reporter.strip() != ""
+                    and session_key(previous_reporter.strip()) != session_key(reporter)):
+                task["reporterSessionId"] = previous_reporter.strip()
+    if not stale_round:
+        # Only a report FOR THIS ROUND claims the card: a stale one must not take
+        # report authority (chat would be skipped) nor the round's wake key.
+        task["source"] = "fleetd-report"
+        task["reportedAt"] = now_iso
+        task["updatedAt"] = now_iso
+        # A new report is a new output/round: an earlier user confirmation, a 24h
+        # archive fold and gc's "nothing moved" marks all belong to the old round.
+        clear_stale_card_marks(task)
+    # A stale report changes informational fields only and deliberately keeps
+    # `updatedAt`: bumping it would break reportedAt == updatedAt for a card whose
+    # `source` was dropped (its only ownership proof is the ledger).
     # Card metadata: owner alias + one-line next_action (+ workspace). T180
     # converged scope: nothing here is mandatory, so a worker can always write
     # its card; a missing field only warns (`--strict` refuses before the write).
@@ -2861,13 +3950,32 @@ def report_authority_covers(entry, task):
 
 
 def report_owned_task(task, authority):
-    """True when `task` is owned by a fleetd writer (not a chat report).
+    """True when an EXPLICIT `fleetd report` owns this card.
 
-    Both fleetd writers own their cards: `report` (explicit fields) and `spawn`
-    (worker binding). Accepts the same two proofs as the parser's skip rule: the
-    `source` field (durable until the host's state POST rebuilds the card from
-    its whitelist) and the sidecar-owned `report-authority.json` entry. The
-    200-card cap uses this too, so trimming can never evict a fleetd card.
+    Only this predicate decides whether a chat block may not overwrite the card:
+    `report` carries authoritative fields (status/acceptance/note), so a chat
+    summary must not replace them. Proofs: the `source` field (durable until the
+    host's state POST rebuilds the card from its whitelist) and the sidecar-owned
+    `report-authority.json` entry.
+
+    A spawn-bound card is deliberately NOT report-owned: it carries no report
+    yet, so a chat report may still update it (the parser preserves the worker
+    binding). See `fleetd_owned_task` for "fleetd wrote this card".
+    """
+    if not isinstance(task, dict):
+        return False
+    if task.get("source") == "fleetd-report":
+        return True
+    task_id = str(task.get("id", "")).upper()
+    return report_authority_covers(authority.get(task_id), task)
+
+
+def fleetd_owned_task(task, authority):
+    """True when ANY fleetd writer wrote this card (`report` or `spawn`).
+
+    Used where the question is "is this card sidecar data?" rather than "may a
+    chat block overwrite it". Today the only caller is the 200-card cap; archive/
+    restore, review evidence and repair ask the narrower `report_owned_task`.
     """
     if not isinstance(task, dict):
         return False
@@ -2930,11 +4038,19 @@ def remember_report_authority(task_id, now_iso, tasks, warnings, task=None):
 # key wins, which needs no cross-process rewrite and tolerates a torn line.
 #
 # Self-write guard (T114): a report whose reporter resolves to the commander is
-# NOT a wake-up — `--reporter` defaults to the commander, so an un-annotated
-# `fleetd report` is the commander writing its own summary. Such a trigger is
-# recorded as `skipped` (reason self/no worker/worker is commander) and queues
-# nothing. A markdown block written by the commander itself never wakes it
-# either; only worker-authored blocks and worker-reporter `report` calls do.
+# NOT a wake-up — the commander writing its own summary must not wake itself.
+# Such a trigger is recorded as `skipped` (reason self/no worker/worker is
+# commander) and queues nothing. A markdown block written by the commander
+# itself never wakes it either; only worker-authored blocks and worker-reporter
+# `report` calls do.
+#
+# Reporter identity (T379): `--reporter` is not the only source any more. When
+# it is absent the reporter is `$DSH_SESSION_ID` (what the host injects into
+# every tool process) and only then `state.commanderSessionId`. Before T379 the
+# commander was the unconditional default, so a worker's `fleetd report` wrote
+# `reporterSessionId == commander`, the guard above called it a self-write and
+# the wake-up was `skipped/self` — the lead never heard the worker finished.
+# The guard itself is unchanged: `DSH_SESSION_ID == commander` is still `self`.
 #
 # Degradation: a queue append that fails records the key as `pending` with an
 # attempt counter; the next `report`/scan retries it. After
@@ -3144,10 +4260,10 @@ def notify_report(task, commander_session_id, via="report", pending=None, warnin
     already claimed by this sidecar or by the host's turn-end notice.
 
     Self-write guard (T114): a card written BY the commander must never wake
-    the commander. `--reporter` defaults to `state.commanderSessionId`, so an
-    un-annotated `fleetd report` is a self-write by definition; the card also
-    needs a real worker binding that is not the commander. Skipped triggers are
-    recorded as `state=skipped` instead of silently vanishing.
+    the commander. The reporter is `--reporter`, else `$DSH_SESSION_ID`, else
+    `state.commanderSessionId` (T379); the card also needs a real worker binding
+    that is not the commander. Skipped triggers are recorded as `state=skipped`
+    instead of silently vanishing.
     """
     if not isinstance(task, dict):
         return {"state": "skipped", "reason": "no task"}
@@ -3629,6 +4745,18 @@ def resolve_block_notice(entry, reason):
     return key
 
 
+def _entry_is_stalled_eligible(entry, state):
+    """True when the T369 stall rule will mark this card in the same patrol pass."""
+    task = _task_by_id(state, entry.get("taskId")) if isinstance(state, dict) else None
+    if not isinstance(task, dict):
+        return False
+    if str(task.get("status") or "") not in lifecycle().STALLED_STATUSES:
+        return False
+    if entry.get("reason") != "no-activity":
+        return False
+    return entry.get("lastEvent") != "turn/end"
+
+
 def notify_blocked(entry, commander_session_id, warnings=None, state=None):
     """Queue ONE block notice for the commander (or record why it was suppressed)."""
     task_id = str(entry.get("taskId", "")).upper()
@@ -3637,6 +4765,16 @@ def notify_blocked(entry, commander_session_id, warnings=None, state=None):
         key = resolve_block_notice(entry, "resolved: task terminal/archived before delivery")
         return {"state": "resolved", "taskId": task_id, "key": key,
                 "reason": "task-terminal"}
+    # T369 symmetric dedupe: `sweep --apply` may already have told the lead that
+    # this exact epoch went stalled (the card carries the key). One incident must
+    # yield one message regardless of which command saw it first.
+    if state is not None:
+        stalled_key = lifecycle().stalled_epoch_key(
+            task_id, round_number, entry.get("lastActivityMs"))
+        card = _task_by_id(state, task_id)
+        if isinstance(card, dict) and str(card.get("stalledNotifyKey") or "") == stalled_key:
+            return {"state": "duplicate", "taskId": task_id,
+                    "reason": "stalled notice already sent for this epoch"}
     if _report_notice_covers(entry):
         return {"state": "duplicate", "taskId": task_id, "reason": "report already delivered"}
     if not isinstance(commander_session_id, str) or commander_session_id.strip() == "":
@@ -3666,6 +4804,10 @@ def notify_blocked(entry, commander_session_id, warnings=None, state=None):
                 "detectedAt": entry.get("detectedAt"),
             }
             text = blocked_notify_text(entry)
+            if state is not None and _entry_is_stalled_eligible(entry, state):
+                # T369: the same epoch is a "stalled worker"; this notice is the
+                # one lead message for it, so say what the card carries.
+                text += "（T369：卡片已标 ⚠stalled，worker 有新事件后自动清除）"
             try:
                 enqueue_relay_notice(commander_session_id, text, message_id, {
                     "source": "fleet-block", "taskId": task_id, "round": round_number,
@@ -3812,6 +4954,44 @@ def collect_digest(state, since, now=None, threshold_minutes=None, task_filter=N
             produced = [item for item in produced if item.get("taskId") != entry["taskId"]]
         blocked.append(entry)
         seen.add(entry["taskId"])
+    # T369: a stalled card is current state, not a change since `since`; list
+    # every card the last patrol marked so `digest` keeps showing ⚠stalled until
+    # the worker resumes (then the mark is cleared and the row disappears).
+    stalled = []
+    now_ms = int(now.timestamp() * 1000)
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("id", "")).upper()
+        if task_filter and task_id not in task_filter:
+            continue
+        anchor = task.get("stalledAt")
+        if not isinstance(anchor, str) or anchor.strip() == "":
+            continue
+        stamp = parse_iso_timestamp(anchor)
+        if stamp is None:
+            continue
+        status = str(task.get("status") or "")
+        if status in REPORT_TERMINAL_STATUSES or task.get("archivedAt"):
+            continue
+        stalled.append({
+            "taskId": task_id,
+            "title": task.get("title") or "",
+            "status": status,
+            "round": task.get("round") or 0,
+            "workerSessionId": task.get("workerSessionId") or "",
+            "stalledAt": iso_from_ms(int(stamp.timestamp() * 1000)),
+            "ageMinutes": round(max(0.0, (now_ms - stamp.timestamp() * 1000) / 60000.0), 1),
+            "reason": task.get("stalledReason") or "no-activity",
+            "key": task.get("stalledNotifyKey") or "",
+        })
+    stalled.sort(key=lambda item: (-item["ageMinutes"], item["taskId"]))
+    if stalled:
+        # One incident, one row: the same mid-turn silence must not be listed as
+        # both "阻塞" (the old no-activity detector) and "停摆" (the card mark).
+        stalled_ids = {item["taskId"] for item in stalled}
+        blocked = [item for item in blocked
+                   if str(item.get("taskId", "")).upper() not in stalled_ids]
     pending = []
     for entry in read_pending_summary():
         stamp = parse_iso_timestamp(entry.get("at") or entry.get("updatedAt"))
@@ -3832,6 +5012,7 @@ def collect_digest(state, since, now=None, threshold_minutes=None, task_filter=N
         "completed": completed,
         "failed": failed,
         "blocked": blocked,
+        "stalled": stalled,
         "produced": produced,
         "pending": pending,
         "blockNotices": notices,
@@ -3841,6 +5022,7 @@ def collect_digest(state, since, now=None, threshold_minutes=None, task_filter=N
             "completed": len(completed),
             "failed": len(failed),
             "blocked": len(blocked),
+            "stalled": len(stalled),
             "produced": len(produced),
             "pending": len(pending),
             "total": len(completed) + len(failed) + len(blocked) + len(produced),
@@ -3899,6 +5081,14 @@ def print_digest(payload):
             print("  %s  %s  round=%s  %s%s" % (
                 item.get("taskId"), item.get("status"), item.get("round"),
                 item.get("title", ""), detail))
+    stalled = payload.get("stalled") or []
+    print("停摆 %d:" % len(stalled))
+    for item in stalled:
+        age = item.get("ageMinutes")
+        label = "⚠stalled(%s)" % (_fmt_age(age) if age is not None else "?")
+        print("  %s  %s  %s  round=%s  %s" % (
+            item.get("taskId"), item.get("status"), label,
+            item.get("round"), item.get("reason") or ""))
     pending = payload.get("pending") or []
     print("待办摘要 %d:" % len(pending))
     for item in pending:
@@ -4010,6 +5200,13 @@ def compute_unreported(tasks, minutes=None, now=None, task_filter=None,
             continue
         status = str(task.get("status") or "")
         blocked_item = blocked_by_id.get(task_id)
+        # T369: a stalled notice already told the lead about this epoch; an
+        # "unreported" reminder would be the second message for one incident.
+        if blocked_item is not None:
+            stalled_key = lifecycle().stalled_epoch_key(
+                task_id, blocked_item.get("round"), blocked_item.get("lastActivityMs"))
+            if str(task.get("stalledNotifyKey") or "") == stalled_key:
+                continue
         # R5 covers work that is waiting for the commander (completed but not
         # accepted, blocked, or bounced). A passed/failed/archived card is done:
         # a reminder sent before the operator updated it must not be re-sent.
@@ -4141,7 +5338,7 @@ def remind_unreported(items, commander_session_id, warnings=None, state=None):
 
 
 def patrol_once(minutes=None, notify=True, task_filter=None, now=None,
-                threshold_minutes=None, dry_run=False):
+                threshold_minutes=None, dry_run=False, stalled_minutes=None):
     """One proactive pass: detect blocks, notify the commander, remind unreported."""
     try:
         state = _decode_state(_read_state_bytes())
@@ -4168,14 +5365,40 @@ def patrol_once(minutes=None, notify=True, task_filter=None, now=None,
         reminder_results = remind_unreported(unreported, commander, state=state)
     # Silent-worker net: the same 2-strike rule `sweep` uses, so the watch loop
     # (which only runs patrol) still nudges a worker that ended its turn silently.
+    # `reported`/`cleared` record the cards that were written after the turn end
+    # (lead代写 included), so the output says why no alert fired.
     silence = {"strikes": lifecycle().sweep_strikes(None),
-               "observed": [], "waiting": [], "nudged": [], "skipped": [], "warnings": []}
+               "observed": [], "waiting": [], "nudged": [], "skipped": [],
+               "reported": [], "cleared": [], "warnings": []}
     try:
         silence = lifecycle().patrol_silence(
             sys.modules[__name__], state, notify=notify, now=now, minutes=None,
             record=not dry_run)
     except (FleetdError, OSError) as error:
         silence["warnings"].append("silence net failed: %s" % error)
+    # T369: worker still mid-turn but silent past the threshold -> mark the card
+    # and tell the lead once per (taskId, round, last-event) epoch. `--dry-run`
+    # never writes state; a later session event clears the mark on the next pass.
+    stalled = {"minutes": lifecycle().stalled_minutes(stalled_minutes),
+               "detected": [], "marked": [], "notified": [], "cleared": [],
+               "skipped": [], "warnings": []}
+    try:
+        detected, stalled_skipped = lifecycle().detect_stalled_workers(
+            sys.modules[__name__], tasks, minutes=stalled_minutes, now=now,
+            task_filter=task_filter)
+        stalled["detected"] = detected
+        if not dry_run:
+            applied = apply_stalled_marks(
+                detected, notify=notify, commander=commander,
+                minutes=stalled_minutes, now=now, task_filter=task_filter)
+            for key in ("marked", "cleared", "notified", "skipped"):
+                stalled[key] = applied[key]
+            stalled["warnings"].extend(applied["warnings"])
+        else:
+            stalled["skipped"] = [{"taskId": item["taskId"], "reason": "dry-run: not recorded"}
+                                  for item in detected]
+    except (FleetdError, OSError) as error:
+        stalled["warnings"].append("stalled detection failed: %s" % error)
     return {
         "ok": True,
         "generatedAt": (now or datetime.datetime.now().astimezone()).isoformat(timespec="seconds"),
@@ -4190,6 +5413,7 @@ def patrol_once(minutes=None, notify=True, task_filter=None, now=None,
         "reminded": reminder_results,
         "resolvedStale": resolved_stale,
         "silence": silence,
+        "stalled": stalled,
         "pendingSummary": read_pending_summary(),
     }
 
@@ -4231,6 +5455,7 @@ def command_patrol(args):
             notify=not (getattr(args, "no_notify", False) or dry_run),
             task_filter={normalize_task_id(value) for value in getattr(args, "task", None) or []},
             dry_run=dry_run,
+            stalled_minutes=getattr(args, "stalled_minutes", None),
         )
     except FleetdError as error:
         print("patrol: %s" % error, file=sys.stderr)
@@ -4242,8 +5467,9 @@ def command_patrol(args):
     blocked = payload["blocked"]
     unreported = payload["unreported"]
     prefix = "[dry-run] " if dry_run else ""
-    print(prefix + "patrol: blocked=%d unreported=%d pending=%d (threshold=%g min, unreported=%g min)"
-          % (len(blocked), len(unreported), len(payload["pendingSummary"]),
+    print(prefix + "patrol: blocked=%d unreported=%d stalled=%d pending=%d (threshold=%g min, unreported=%g min)"
+          % (len(blocked), len(unreported), len((payload.get("stalled") or {}).get("detected") or []),
+             len(payload["pendingSummary"]),
              payload["thresholdMinutes"], payload["unreportedMinutes"]))
     for item in blocked:
         print("  blocked %s round=%s reason=%s last=%s"
@@ -4258,9 +5484,19 @@ def command_patrol(args):
     for item in payload["reminded"]:
         print("  remind %s -> %s" % (item.get("taskId"), item.get("state")))
     lifecycle().print_silence(payload.get("silence") or {}, prefix="  ")
-    if not blocked and not unreported:
+    print_stalled(payload.get("stalled") or {}, prefix="  ")
+    if not blocked and not unreported and not (payload.get("stalled") or {}).get("detected"):
         print("  nothing needs the commander's attention")
     return 0
+
+
+def _round_of(value):
+    """`--round` as an int, or None when it is not a plain positive integer."""
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 1 else None
 
 
 def apply_report(task_id, status, title=None, acceptance=None, note=None, evidence=None,
@@ -4283,10 +5519,16 @@ def apply_report(task_id, status, title=None, acceptance=None, note=None, eviden
             state = _decode_state(raw_before)
             now_iso = iso_now()
             warnings = []
+            # T379: resolve the emitter ONCE per attempt and use the same value
+            # for the card and for the wake-up guard, so a worker's report can
+            # never be written as "the commander reported".
+            reporter_value = reporter
+            if reporter_value is None:
+                reporter_value = default_reporter(state.get("commanderSessionId"))
             task, before, changed = report_task_update(
                 state, task_id, status, title=title, acceptance=acceptance, note=note,
                 evidence=evidence, worker=worker, round_number=round_number,
-                reporter=reporter, force=force, strict_evidence=strict_evidence,
+                reporter=reporter_value, force=force, strict_evidence=strict_evidence,
                 index=index, now_iso=now_iso, warnings=warnings, objects=objects,
                 workspace=workspace, waiting_on=waiting_on,
                 owner=owner, next_action=next_action, strict=strict,
@@ -4302,6 +5544,10 @@ def apply_report(task_id, status, title=None, acceptance=None, note=None, eviden
                 "stateFile": state_path(),
                 "warnings": warnings,
                 "attempts": attempt,
+                "staleRound": bool(
+                    round_number is not None and before is not None
+                    and _round_of(round_number) is not None
+                    and _round_of(round_number) < (int(before.get("round") or 0))),
             }
             if dry_run:
                 return result
@@ -4312,13 +5558,36 @@ def apply_report(task_id, status, title=None, acceptance=None, note=None, eviden
             except OSError as error:
                 raise FleetdError("cannot write %s: %s" % (state_path(), error))
             if written:
+                if result["staleRound"]:
+                    # A stale report merged informational fields only: leave the
+                    # report ledger and the wake ledger untouched.
+                    result["notify"] = {"state": "skipped", "reason": "stale-round"}
+                    return result
                 remember_report_authority(task_id, now_iso, new_tasks, result["warnings"], task)
+                # A report is exactly the proof the silent-worker net waits for.
+                # Clear the strikes for this card even when the reporter is the
+                # lead (`--owner lead`), a non-worker alias, or a `--force`
+                # revive: otherwise the next sweep could still nudge from stale
+                # counts while the card already says "reported".
+                try:
+                    cleared = lifecycle().clear_silence_strikes(
+                        sys.modules[__name__], task_id,
+                        reason="report %s at %s" % (task_id, now_iso))
+                except (FleetdError, OSError) as error:
+                    result["warnings"].append("silence strikes not cleared: %s" % error)
+                else:
+                    if cleared:
+                        result["silenceCleared"] = cleared
                 # Wake the commander on the next relay tick (hook + next-turn
                 # delivery); one notice per taskId+round, retried on failure.
+                # The wake-up guard needs the REAL emitter: the card's
+                # reporterSessionId may have been kept from a previous round so
+                # the host sanitizer does not blank the worker binding. T379:
+                # that emitter is `--reporter`, else `$DSH_SESSION_ID`, else the
+                # commander — the same resolution the card got above.
                 result["notify"] = notify_report(
                     task, state.get("commanderSessionId"), via="report",
-                    warnings=result["warnings"],
-                    reporter=task.get("reporterSessionId"),
+                    warnings=result["warnings"], reporter=reporter_value,
                 )
                 if result["notify"].get("state") in ("pending", "dead"):
                     result["warnings"].append("commander wake %s: %s"
@@ -4486,6 +5755,9 @@ def _sync_archive_authority(task, tasks, anchor_iso, restore, warnings):
     task_id = str(task.get("id", "")).upper()
     authority = load_report_authority()
     entry = authority.get(task_id)
+    # Only an explicit report owns the ledger entry. A spawn-only card must not
+    # gain report authority here: the ledger would make report_owned_task() skip
+    # its chat summaries forever (it has no report of its own yet).
     report_owned = task.get("source") == "fleetd-report" or isinstance(entry, dict)
     if not report_owned:
         return
@@ -4495,14 +5767,7 @@ def _sync_archive_authority(task, tasks, anchor_iso, restore, warnings):
         # in a host state round-trip, and remember_report_authority copies from
         # `task`, so re-anchoring with a bare card would erase them.
         merged = dict(task)
-        if isinstance(entry, dict):
-            if "note" not in merged and isinstance(entry.get("note"), str):
-                merged["note"] = entry["note"]
-            if "noteAt" not in merged and isinstance(entry.get("noteAt"), str):
-                merged["noteAt"] = entry["noteAt"]
-            if "evidence" not in merged and isinstance(entry.get("evidence"), list):
-                merged["evidence"] = [dict(item) for item in entry["evidence"]
-                                      if isinstance(item, dict)]
+        restore_report_fields_from_ledger(merged, entry)
         remember_report_authority(task_id, anchor_iso, tasks, warnings, merged)
     elif not isinstance(entry, dict):
         # `source` says report-owned but the ledger entry is missing (a host
@@ -5036,8 +6301,8 @@ def session_turn_state(path):
     A partial trailing zstd frame is a warning (the committed frames still
     count); an unreadable file or a log with no complete frame is an error.
     """
-    result = {"events": 0, "lastType": None, "lastTimeMs": None,
-              "turn": "unknown", "error": None, "warning": None}
+    result = {"events": 0, "lastType": None, "lastTimeMs": None, "turnEndMs": None,
+              "turnEndsMs": [], "turn": "unknown", "error": None, "warning": None}
     try:
         with open(path, "rb") as handle:
             data = handle.read()
@@ -5075,6 +6340,11 @@ def session_turn_state(path):
         stamp = event.get("time")
         if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
             result["lastTimeMs"] = int(stamp)
+            if kind == "turn/end":
+                # The silence net compares card writes against the actual turn
+                # end, not against a later user/tool event that shares the log.
+                result["turnEndMs"] = int(stamp)
+                result["turnEndsMs"].append(int(stamp))
     if last_turn == "turn/end":
         result["turn"] = "ended"
     elif last_turn == "turn/start":
@@ -5165,6 +6435,24 @@ def scan_worker_sessions(tasks, commander=None, task_filter=None, session_filter
                 last_ms = int(os.path.getmtime(path) * 1000)
             except OSError:
                 last_ms = None
+        # The silent-worker rule is per ROUND: once the card was written after
+        # the first turn/end of the current round, later turn/end events in the
+        # same round are covered ("一旦…不再告警"). Fall back to the newest
+        # turn/end for legacy cards without `roundStartedAt` (conservative).
+        round_started = task.get("roundStartedAt")
+        round_started_ms = None
+        if isinstance(round_started, str) and round_started.strip() != "":
+            parsed = parse_iso_timestamp(round_started)
+            if parsed is not None:
+                round_started_ms = int(parsed.timestamp() * 1000)
+        turn_ends = [int(value) for value in (summary.get("turnEndsMs") or [])
+                     if isinstance(value, (int, float)) and not isinstance(value, bool)]
+        if round_started_ms is not None:
+            first_turn_ends = [value for value in turn_ends if value >= round_started_ms]
+        else:
+            first_turn_ends = []
+        first_turn_end_ms = min(first_turn_ends) if first_turn_ends \
+            else summary.get("turnEndMs")
         entry = {
             "taskId": task_id,
             "title": task.get("title") or "",
@@ -5175,6 +6463,13 @@ def scan_worker_sessions(tasks, commander=None, task_filter=None, session_filter
             "lastEvent": summary["lastType"],
             "lastActivityAt": _iso_from_ms(last_ms),
             "lastActivityMs": last_ms,
+            # The actual turn/end time (may differ from lastActivityAt when a
+            # later user/tool event is the newest log line); the silent-worker
+            # net compares card writes against this, not against the mtime.
+            "turnEndAt": _iso_from_ms(summary.get("turnEndMs")) or _iso_from_ms(last_ms),
+            "roundStartedAt": round_started if isinstance(round_started, str) else None,
+            "roundFirstTurnEndAt": _iso_from_ms(first_turn_end_ms),
+            "roundFirstTurnEndMs": first_turn_end_ms,
             "suggestedAction": sweep_suggested_action(status),
             "apply": status in SWEEP_MARK_STATUSES,
         }
@@ -5240,6 +6535,218 @@ def apply_sweep_marks(candidates, note=SWEEP_NOTE, lock_timeout=None):
     raise FleetdError("state.json kept changing; gave up after %d attempts" % REPORT_WRITE_ATTEMPTS)
 
 
+# -- T369: stalled-worker card mark + one lead notice per epoch ---------------
+
+def _stalled_still_true(item, task, index):
+    """Re-check one detection right before writing: the worker may have resumed.
+
+    A line the worker wrote between the scan and the state write must win, so a
+    stale scan can never paint `⚠stalled` onto an active card. Comparing the
+    newest event time is enough: the card itself is not the evidence here.
+    """
+    if str(task.get("status") or "") not in lifecycle().STALLED_STATUSES:
+        return False
+    if isinstance(task.get("archivedAt"), str) and task["archivedAt"] != "":
+        return False
+    worker = task.get("workerSessionId")
+    worker = worker.strip() if isinstance(worker, str) else ""
+    if worker == "" or session_key(worker) != session_key(item.get("workerSessionId") or ""):
+        return False
+    try:
+        if int(task.get("round") or 0) != int(item.get("round") or 0):
+            return False
+    except (TypeError, ValueError):
+        return False
+    path = index.get(session_key(worker))
+    if path is None:
+        return False
+    summary = session_summary(path)
+    if not isinstance(summary, dict):
+        return False
+    last_ms = summary.get("lastTimeMs")
+    if not isinstance(last_ms, (int, float)) or isinstance(last_ms, bool):
+        return False
+    return int(last_ms) == int(item.get("lastActivityMs") or 0)
+
+
+def _block_notice_covers_epoch(task_id, round_number, last_activity_ms):
+    """True when a delivered `fleet-block` notice already covers this epoch.
+
+    `detect_blocked_tasks` (run by patrol) reports the very same mid-turn
+    silence for a running/queued/dispatched card, and its ledger key is also
+    `taskId + round + lastActivityMs`. Sending a second "stalled" message for
+    that epoch would be exactly the duplicate the T369 contract forbids, so the
+    stalled path only writes the card mark in that case. `sweep --apply` (which
+    has no block path) sends the dedicated stalled notice itself.
+    """
+    key = "BLOCK:%s:%d:%s" % (str(task_id).upper(), int(round_number or 0),
+                              int(last_activity_ms or 0))
+    entry = read_notify_entries(block_notify_path()).get(key)
+    return isinstance(entry, dict) and entry.get("state") == "sent"
+
+
+def apply_stalled_marks(items, notify=True, commander=None, minutes=None, now=None,
+                        lock_timeout=None, warnings=None, index=None, task_filter=None):
+    """Write/clear `stalledAt` + `stalledReason`; tell the lead once per epoch.
+
+    Scope: the two observability fields plus the dedupe key — a card's `status`
+    is never rewritten, so every status consumer (sweep's terminal rule, the
+    views' needs-you mapping) keeps working. One atomic state write per pass
+    under `state.lock`; a repeated pass over the same silence re-confirms the
+    mark and sends nothing (`stalledNotifyKey` == the epoch key).
+
+    `task_filter` limits BOTH marking and clearing: `sweep --task T07` must not
+    wipe the marks of cards it did not scan. The notice is queued *inside* the
+    lock, so two racing patrol processes cannot both notify: the loser reads the
+    winner's `stalledNotifyKey` and stays silent.
+    Returns `{marked, cleared, notified, skipped, warnings}`.
+    """
+    now = now or datetime.datetime.now().astimezone()
+    warnings = warnings if warnings is not None else []
+    detected = {}
+    for item in items or []:
+        if isinstance(item, dict):
+            detected[str(item.get("taskId", "")).upper()] = item
+    if index is None:
+        index = session_file_index()
+    index = index if isinstance(index, dict) else {}
+    timeout = report_lock_timeout() if lock_timeout is None else max(0.05, float(lock_timeout))
+    queued = {}
+    with file_lock(state_lock_path(), timeout=timeout):
+        for _attempt in range(1, REPORT_WRITE_ATTEMPTS + 1):
+            raw_before = _read_state_bytes()
+            state = _decode_state(raw_before)
+            tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+            now_iso = now.isoformat(timespec="seconds")
+            result = {"marked": [], "cleared": [], "notified": [], "skipped": [],
+                      "warnings": warnings}
+            changed_any = False
+            for task in tasks:
+                if not isinstance(task, dict):
+                    continue
+                task_id = str(task.get("id", "")).upper()
+                if task_filter and task_id not in task_filter:
+                    continue  # a filtered pass reports only what it scanned
+                item = detected.get(task_id)
+                if item is not None and not _stalled_still_true(item, task, index):
+                    item = None  # the worker resumed between the scan and this write
+                if item is None:
+                    if task.get("stalledAt") or task.get("stalledReason"):
+                        # Recovery signal: the session moved on (or the card left
+                        # the in-flight set). Clearing is the observable event.
+                        task.pop("stalledAt", None)
+                        task.pop("stalledReason", None)
+                        result["cleared"].append(task_id)
+                        changed_any = True
+                    continue
+                anchor = item.get("stalledAt") or item.get("lastActivityAt") or ""
+                reason = lifecycle().stalled_reason(item, minutes)
+                if task.get("stalledAt") != anchor:
+                    task["stalledAt"] = anchor
+                    changed_any = True
+                if task.get("stalledReason") != reason:
+                    task["stalledReason"] = reason
+                    changed_any = True
+                key = item.get("key") or lifecycle().stalled_epoch_key(
+                    task_id, item.get("round"), item.get("lastActivityMs"))
+                result["marked"].append({
+                    "taskId": task_id, "status": task.get("status"),
+                    "round": int(item.get("round") or 0), "key": key,
+                    "stalledAt": anchor, "lastEvent": item.get("lastEvent"),
+                    "ageMinutes": item.get("ageMinutes"),
+                })
+                if not notify:
+                    result["skipped"].append({"taskId": task_id, "reason": "notify disabled"})
+                    continue
+                if task.get("stalledNotifyKey") == key:
+                    result["skipped"].append({
+                        "taskId": task_id,
+                        "reason": "already notified for this stall epoch"})
+                    continue
+                if not isinstance(commander, str) or commander.strip() == "":
+                    result["skipped"].append({"taskId": task_id,
+                                              "reason": "no commander session pinned"})
+                    continue
+                if _block_notice_covers_epoch(task_id, item.get("round"),
+                                              item.get("lastActivityMs")):
+                    result["skipped"].append({
+                        "taskId": task_id,
+                        "reason": "blocked notice already told the lead for this epoch"})
+                    continue
+                delivered = queued.get(key)
+                if delivered is None:
+                    message_id = "fleet-stalled-" + key.replace(":", "-").lower()
+                    try:
+                        enqueue_relay_notice(
+                            commander, lifecycle().stalled_lead_text(item, minutes),
+                            message_id, {
+                                "source": "fleet-stalled", "kind": "stalled",
+                                "taskId": task_id,
+                                "round": int(item.get("round") or 0),
+                                "workerSessionId": item.get("workerSessionId") or "",
+                            })
+                        delivered = "sent"
+                    except OSError as error:
+                        delivered = "error"
+                        warnings.append("stalled notice %s not queued: %s" % (task_id, error))
+                    queued[key] = delivered
+                if delivered != "sent":
+                    result["skipped"].append({"taskId": task_id,
+                                              "reason": "stalled notice not queued"})
+                    continue
+                task["stalledNotifyKey"] = key
+                changed_any = True
+                result["notified"].append({
+                    "taskId": task_id, "key": key,
+                    "round": int(item.get("round") or 0), "stalledAt": anchor,
+                    "messageId": "fleet-stalled-" + key.replace(":", "-").lower()})
+            if not changed_any:
+                return result
+            state["updatedAt"] = now_iso
+            if _write_state_atomic(state, guard_raw=raw_before):
+                return result
+            warnings.append("state.json changed while marking stalled; retried")
+    raise FleetdError("state.json kept changing; gave up after %d attempts"
+                      % REPORT_WRITE_ATTEMPTS)
+
+
+def _stalled_age_label(value, now=None):
+    age = _minutes_since_ms(_ms_of(value), now)
+    return "⚠stalled(%s)" % _fmt_age(age)
+
+
+def print_stalled(result, prefix="  "):
+    """Human summary shared by `sweep` and `patrol`."""
+    if not isinstance(result, dict):
+        return
+    detected = result.get("detected") or []
+    notified = result.get("notified") or []
+    cleared = result.get("cleared") or []
+    if not detected and not notified and not cleared:
+        return
+    if detected:
+        print("stalled: %d card(s) with the worker still mid-turn and silent >%gm"
+              % (len(detected), float(result.get("minutes") or lifecycle().STALLED_MINUTES_DEFAULT)))
+    for item in detected:
+        print("%s%s %s status=%s 最后事件=%s @ %s（worker=%s）"
+              % (prefix, item["taskId"], _stalled_age_label(item.get("stalledAt")),
+                 item.get("status"), item.get("lastEvent") or "?",
+                 item.get("lastActivityAt") or "?",
+                 item.get("alias") or (item.get("workerSessionId") or "")[:18]))
+    for entry in notified:
+        print("%s%s 已通知 lead（第 %s 轮；停摆点 %s；同一停摆只通知一次）"
+              % (prefix, entry["taskId"], entry.get("round"),
+                 entry.get("stalledAt") or "-"))
+    for entry in result.get("skipped") or []:
+        if entry.get("reason") in ("notify disabled", "no commander session pinned",
+                                   "stalled notice not queued"):
+            print("%s%s 未通知 lead：%s" % (prefix, entry.get("taskId"), entry["reason"]))
+    for task_id in cleared:
+        print("%s%s worker 已恢复，已清除 ⚠stalled" % (prefix, task_id))
+    for warning in result.get("warnings") or []:
+        print("%swarn: %s" % (prefix, warning))
+
+
 SWEEP_COLUMNS = ("TASK", "STATUS", "ROUND", "WORKER SESSION", "LAST ACTIVITY", "SUGGESTED ACTION")
 
 
@@ -5265,6 +6772,15 @@ def _print_sweep_table(candidates):
 
 
 def command_sweep(args):
+    # `--json` carries Chinese titles/notes; a GBK console (cp936, the zh-CN
+    # default) cannot encode every character (e.g. "↔") and would crash after
+    # the silence ledger was already written. Backslash-replace keeps the JSON
+    # valid (the escape is legal inside a JSON string) and never aborts a sweep.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     try:
         state = _decode_state(_read_state_bytes())
     except FleetdError as error:
@@ -5287,19 +6803,49 @@ def command_sweep(args):
             print("sweep --apply: %s" % error, file=sys.stderr)
             return 1
     # Silent-worker net (T180): the worker ended a turn and did not report. The
-    # same pass runs inside patrol, so the watch loop enforces it too.
+    # same pass runs inside patrol, so the watch loop enforces it too. A card
+    # written after the turn ended (lead `report --owner lead`, worker report,
+    # beat, parser) is reported: `reported` keeps the evidence for the output.
     silence = {"strikes": lifecycle().sweep_strikes(getattr(args, "strikes", None)),
-               "observed": [], "waiting": [], "nudged": [], "skipped": [], "warnings": []}
+               "observed": [], "waiting": [], "nudged": [], "skipped": [],
+               "reported": [], "cleared": [], "warnings": []}
     try:
+        reported = []
         silent = lifecycle().detect_silent_workers(
             sys.modules[__name__], tasks, candidates,
-            minutes=getattr(args, "minutes", None), task_filter=task_filter)
+            minutes=getattr(args, "minutes", None), task_filter=task_filter,
+            reported=reported)
         silence = lifecycle().record_and_escalate_silence(
             sys.modules[__name__], silent, notify=bool(getattr(args, "nudge", True)),
-            strikes=getattr(args, "strikes", None), commander=commander)
+            strikes=getattr(args, "strikes", None), commander=commander,
+            reported=reported)
         silence["silent"] = silent
     except (FleetdError, OSError) as error:
         silence["warnings"].append("silence net failed: %s" % error)
+    # T369: a worker still mid-turn but silent past the threshold is a stall, not
+    # a turn/end. `--apply` writes the card mark and tells the lead once per
+    # epoch; the plain listing stays read-only (it only reports what it sees).
+    stalled = {"minutes": lifecycle().stalled_minutes(getattr(args, "stalled_minutes", None)),
+               "detected": [], "marked": [], "notified": [], "cleared": [],
+               "skipped": [], "warnings": []}
+    try:
+        detected, _stalled_skipped = lifecycle().detect_stalled_workers(
+            sys.modules[__name__], tasks,
+            minutes=getattr(args, "stalled_minutes", None), task_filter=task_filter)
+        stalled["detected"] = detected
+        if getattr(args, "apply", False):
+            applied_stalled = apply_stalled_marks(
+                detected, notify=bool(getattr(args, "nudge", True)), commander=commander,
+                minutes=getattr(args, "stalled_minutes", None), task_filter=task_filter)
+            for key in ("marked", "cleared", "notified", "skipped"):
+                stalled[key] = applied_stalled[key]
+            stalled["warnings"].extend(applied_stalled["warnings"])
+        else:
+            stalled["skipped"] = [{"taskId": item["taskId"],
+                                   "reason": "dry-run: not recorded (pass --apply)"}
+                                  for item in detected]
+    except (FleetdError, OSError) as error:
+        stalled["warnings"].append("stalled detection failed: %s" % error)
     payload = {
         "ok": True,
         "generatedAt": iso_now(),
@@ -5313,6 +6859,7 @@ def command_sweep(args):
         "unchanged": applied["unchanged"],
         "warnings": applied["warnings"],
         "silence": silence,
+        "stalled": stalled,
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -5339,9 +6886,12 @@ def command_sweep(args):
         print()
         print("apply: nothing changed (cards already verifying/needs_decision are left to the operator)")
     lifecycle().print_silence(silence)
+    print_stalled(stalled)
     for warning in applied["warnings"]:
         print("  warning: %s" % warning, file=sys.stderr)
     for warning in silence.get("warnings") or []:
+        print("  warning: %s" % warning, file=sys.stderr)
+    for warning in stalled.get("warnings") or []:
         print("  warning: %s" % warning, file=sys.stderr)
     return 0
 
@@ -5394,6 +6944,7 @@ def scan_once(since_date=None, all_files=False, force_full=False, verbose=False,
             offsets_saved = save_offsets(offsets, previous_raw)
         else:
             result = {"written": False, "tasks": None, "attempts": 0, "skipped_report_source": 0,
+              "skipped_stale_round": 0,
                       "notified": 0}
             offsets_saved = False
     # Every watch cycle retries any wake-up whose queue append failed earlier;
@@ -5412,6 +6963,7 @@ def scan_once(since_date=None, all_files=False, force_full=False, verbose=False,
         "tasks": result.get("tasks"),
         "offsets_saved": offsets_saved,
         "skipped_report_source": int(result.get("skipped_report_source") or 0),
+        "skipped_stale_round": int(result.get("skipped_stale_round") or 0),
         "notified": int(result.get("notified") or 0),
         "notifications_retried": retried_notifications,
         "errors": errors,
@@ -5422,7 +6974,7 @@ def scan_once(since_date=None, all_files=False, force_full=False, verbose=False,
 def _print_scan_result(result, verbose=False):
     line = (
         "parse-reports: sessions=%d read=%d events=%d reports=%d state_written=%s "
-        "offsets_saved=%s skipped_report_source=%d"
+        "offsets_saved=%s skipped_report_source=%d skipped_stale_round=%d"
         % (
             result["session_files"],
             result["files_read"],
@@ -5431,6 +6983,7 @@ def _print_scan_result(result, verbose=False):
             "yes" if result["state_written"] else "no",
             "yes" if result["offsets_saved"] else "no",
             result["skipped_report_source"],
+            int(result.get("skipped_stale_round") or 0),
         )
     )
     print(line)
@@ -5515,7 +7068,7 @@ def _watch_loop(args, started_epoch, since_date):
                                    respect_reported=not args.overwrite_reported)
                 print(
                     "[%s] #%d sessions=%d read=%d events=%d reports=%d state_written=%s "
-                    "skipped_report_source=%d"
+                    "skipped_report_source=%d skipped_stale_round=%d"
                     % (
                         stamp,
                         cycle,
@@ -5525,6 +7078,7 @@ def _watch_loop(args, started_epoch, since_date):
                         result["reports"],
                         "yes" if result["state_written"] else "no",
                         result["skipped_report_source"],
+                        int(result.get("skipped_stale_round") or 0),
                     ),
                     flush=True,
                 )
@@ -6024,8 +7578,13 @@ NEXT_LIMIT = 3
 OVERVIEW_TODO_LIMIT = 5
 OVERVIEW_FILE = "overview.md"
 # 工作区根目录：库里其他命令（watch/inbox/threads）也读它，别删。
+# Default must stay the REPOSITORY ROOT: `sidecar-watchdog.py` launches
+# `fleetd watch` with `FLEET_WORKSPACE=<repo root>` and resolves its own
+# watch state under it. Falling back to HOME made the watchdog-started watch
+# and a manual `fleetd inbox/beat` read different registries.
 FLEET_WORKSPACE = os.path.expanduser(
-    str(os.environ.get("FLEET_WORKSPACE") or _config_path("core", "workspace") or HOME))
+    str(os.environ.get("FLEET_WORKSPACE") or _config_path("core", "workspace")
+        or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 # Legacy name for the workspace registry the watch reads; the shared
 # tests patch it directly, and it mirrors _watch_targets_path().
 FLEET_TARGETS_FILE = os.path.join(FLEET_WORKSPACE, "state", "fleet_watch", "targets.json")
@@ -6342,6 +7901,7 @@ def build_ls_row(task, now=None):
     now = now or _now_local()
     stamp = _ms_of(_ls_last_activity_at(task))
     age = _minutes_since_ms(stamp, now)
+    stalled_at = task.get("stalledAt") if isinstance(task, dict) else None
     return {
         "taskId": _task_id(task),
         "status": str(task.get("status") or ""),
@@ -6353,6 +7913,12 @@ def build_ls_row(task, now=None):
         "ageMinutes": round(age, 1) if age is not None else None,
         "workspace": card_workspace(task),
         "archived": bool(task.get("archivedAt")),
+        # T369: an observability mark, never a status: the view shows it next to
+        # the real status so the board stays readable.
+        "stalled": bool(stalled_at),
+        "stalledAt": str(stalled_at or ""),
+        "stalledLabel": _stalled_age_label(stalled_at, now) if stalled_at else "",
+        "stalledReason": str(task.get("stalledReason") or ""),
     }
 
 
@@ -6409,6 +7975,12 @@ def build_ls_groups(state, include_all=False, now=None):
     return ordered
 
 
+def _ls_status_text(row):
+    """Status column plus the T369 stall mark, never replacing the real status."""
+    label = row.get("stalledLabel") or ""
+    return (str(row.get("status") or "") + (" " + label if label else "")).strip()
+
+
 def print_ls(groups, flat=False):
     row_format = "  %-6s  %-12s  %-50s  %-10s  %-9s  %s"
     flat_format = "  %-14s  %-6s  %-12s  %-42s  %-10s  %-9s  %s"
@@ -6420,8 +7992,9 @@ def print_ls(groups, flat=False):
         for group in groups:
             for row in group["cards"]:
                 total += 1
-                print(flat_format % (group["label"], row["taskId"], row["status"], row["title"],
-                                     row["owner"], row["waitingOn"], row["lastActivity"]))
+                print(flat_format % (group["label"], row["taskId"], _ls_status_text(row),
+                                     row["title"], row["owner"], row["waitingOn"],
+                                     row["lastActivity"]))
         if not groups:
             print(empty)
     else:
@@ -6430,7 +8003,7 @@ def print_ls(groups, flat=False):
             print(row_format % ("卡 id", "状态", "一句话标题", "owner", "waiting_on", "最后活动"))
             for row in group["cards"]:
                 total += 1
-                print(row_format % (row["taskId"], row["status"], row["title"],
+                print(row_format % (row["taskId"], _ls_status_text(row), row["title"],
                                     row["owner"], row["waitingOn"], row["lastActivity"]))
             print()
         if not groups:
@@ -6726,6 +8299,8 @@ def collect_workspace_view(state, now=None, session_index=None):
             last_ms = fact["reviewAtMs"]
             last_text = mr_fact_text(fact)
         updated_ms = _ms_of(task.get("updatedAt") or task.get("reportedAt"))
+        stalled_at = task.get("stalledAt")
+        stalled_ms = _ms_of(stalled_at)
         waiting_on = card_waiting_on(task)
         blocking = (fact or {}).get("blocking") or 0
         verdict = (fact or {}).get("verdict") or ""
@@ -6782,6 +8357,10 @@ def collect_workspace_view(state, now=None, session_index=None):
             "updatedMs": updated_ms,
             "acceptance": task.get("acceptance") if isinstance(task.get("acceptance"), dict) else {},
             "note": str(task.get("note") or ""),
+            "stalled": stalled_ms is not None,
+            "stalledAt": str(stalled_at or ""),
+            "stalledLabel": _stalled_age_label(stalled_at, now) if stalled_at else "",
+            "stalledReason": str(task.get("stalledReason") or ""),
             "task": task,
         })
 
@@ -7136,9 +8715,26 @@ def render_brief(view):
 
 
 def collect_next(view, limit=NEXT_LIMIT):
-    """极简：把待办里最该动手的 3 条翻成「问用户 / 派」两个动作。"""
+    """极简：把待办里最该动手的 3 条翻成「问用户 / 派」两个动作。
+
+    T369: a stalled worker is put first — "the worker went quiet mid-turn" is the
+    one item that must be seen before asking the user or dispatching anew.
+    """
+    limit = max(0, int(limit))
     rows = []
-    for todo in view["todos"][:max(0, int(limit))]:
+    stalled_cards = [card for card in view["cards"]
+                     if card.get("stalled") and card.get("action") != ACTION_DONE]
+    stalled_cards.sort(key=lambda card: -(card.get("silenceMinutes") or 0))
+    for card in stalled_cards[:limit]:
+        rows.append({
+            "taskId": card["taskId"], "action": "unstick",
+            "workspace": card.get("workspacePath") or "未标注工作区",
+            "line": "%s 换人/催：%s %s" % (card.get("stalledLabel") or "⚠stalled",
+                                          card["taskId"], _short(card["title"], 20)),
+            "why": card.get("stalledReason") or "worker 会话无新事件",
+            "assignee": card.get("owner") or "",
+        })
+    for todo in view["todos"][:max(0, limit - len(rows))]:
         card = next((item for item in view["cards"] if item["taskId"] == todo["taskId"]), None)
         if card is None:
             continue
@@ -9038,6 +10634,9 @@ def _minutes_since(stamp):
 # ---------------------------------------------------------------------------
 
 LOCAL_REVIEW_DIR_DEFAULT = os.path.join(os.path.expanduser("~"), "local-review")
+# No machine-specific fallback: this repository promises that no default points
+# at one machine (README). An operator with a gate elsewhere sets
+# FLEET_REVIEW_DIR (preferred) or FLEET_REVIEW_LEGACY_DIR.
 REVIEW_CATCH_ALL = "catch-all"
 REVIEW_EXIT_LABELS = {
     0: "approve",
@@ -9051,14 +10650,43 @@ REVIEW_TIMEOUT_MIN_DEFAULT = 60.0
 _REVIEW_MODULE_CACHE = {}
 
 
-def local_review_dir():
-    """Local review gate dir: `FLEET_REVIEW_DIR` / `LOCAL_REVIEW_DIR` / config / default."""
+def local_review_candidates():
+    """Directories that may hold the gate, in precedence order."""
+    candidates = []
     for name in ("FLEET_REVIEW_DIR", "LOCAL_REVIEW_DIR"):
         value = os.environ.get(name)
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            candidates.append(os.path.expanduser(value.strip()))
     configured = _config_path("review", "dir", "")
-    return configured or LOCAL_REVIEW_DIR_DEFAULT
+    if configured:
+        candidates.append(configured)
+    candidates.append(LOCAL_REVIEW_DIR_DEFAULT)
+    legacy = os.environ.get("FLEET_REVIEW_LEGACY_DIR")
+    if isinstance(legacy, str) and legacy.strip():
+        candidates.append(os.path.expanduser(legacy.strip()))
+    seen, unique = set(), []
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+    return unique
+
+
+def local_review_dir():
+    """Local review gate dir: the first candidate that actually has review.py.
+
+    Existence of the DIRECTORY is not enough: an empty `~/local-review` (or an
+    unrelated checkout) used to shadow a usable gate, and `review --task` would
+    then point at a review.py that does not exist (review R4-3). With no usable
+    candidate the preferred one is returned so the caller reports the missing
+    script instead of silently picking nothing.
+    """
+    candidates = local_review_candidates()
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "review.py")):
+            return candidate
+    return candidates[0]
 
 
 def local_review_script():
@@ -9444,8 +11072,7 @@ def attach_task_evidence(task_id, paths):
         # evidence — otherwise this append would erase them from the ledger too
         # (T202 review P2 r3).
         authority_entry = load_report_authority().get(task_key) or {}
-        owned = (str(task.get("source") or "") == "fleetd-report"
-                 or report_authority_covers(authority_entry, task))
+        owned = report_owned_task(task, {"%s" % task_key: authority_entry})
         if owned:
             for field in ("note", "workspace", "waiting_on"):
                 value = authority_entry.get(field)
@@ -11890,11 +13517,18 @@ def main():
     # `--queue` must be parsed even when it follows the text (the old
     # argparse.REMAINDER swallowed it into the message). Text starting with `-`
     # still works after a bare `--`.
-    send.add_argument("text", nargs="+")
+    send.add_argument("text", nargs="*")
     send.add_argument(
         "--queue",
         action="store_true",
         help="skip steer and always use the legacy relay queue (delivered on the next turn)",
+    )
+    send.add_argument(
+        "-f",
+        "--file",
+        help="read the message body from a UTF-8 file; use this for long text or text "
+             "containing tokens that argparse would treat as options (for example a "
+             "line starting with '-')",
     )
     send.set_defaults(func=command_send)
     log = sub.add_parser("log", help="tail the relay log")
@@ -11904,6 +13538,9 @@ def main():
     targets.add_argument("--check", action="store_true",
                          help="verify lead/commander aliases match state.commanderSessionId (exit 2 on drift)")
     targets.add_argument("--json", action="store_true", help="machine-readable output with --check")
+    targets.add_argument("--titles", action="store_true",
+                         help="add a human-readable title column (card title > DSH GUI title); "
+                              "the alias stays as the internal id")
     targets.set_defaults(func=command_targets)
     reg = sub.add_parser("register", help="register an existing session id under an alias")
     reg.add_argument("alias")
@@ -11916,9 +13553,30 @@ def main():
     )
     spawn.add_argument("alias")
     spawn.add_argument("--cwd", required=True, help="working directory of the new session")
-    spawn.add_argument("--title", required=True, help="session title shown in the GUI")
+    spawn.add_argument(
+        "--title",
+        default=None,
+        help="session title shown in the GUI. Required, and must be human-readable Chinese: "
+             "the alias is only an internal id (omitting it is a usage error with a "
+             "suggested title)",
+    )
     spawn.add_argument("--prompt", help="first task prompt (use --prompt-file for long task books)")
     spawn.add_argument("--prompt-file", dest="prompt_file", help="read the first task prompt from this UTF-8 file")
+    spawn.add_argument(
+        "--cwd-guard",
+        dest="cwd_guard",
+        action="store_true",
+        default=True,
+        help="require --cwd to equal the first path on the task book's 【工作区】 line "
+             "(default: on; T368)",
+    )
+    spawn.add_argument(
+        "--no-cwd-guard",
+        dest="cwd_guard",
+        action="store_false",
+        help="disable the task-book 【工作区】 match (troubleshooting only; "
+             "--cwd must still exist and be a directory)",
+    )
     spawn.add_argument(
         "--reuse-session-id",
         dest="reuse_session_id",
@@ -11928,7 +13586,8 @@ def main():
     spawn.add_argument(
         "--task",
         help="task id for the injected report clause AND the card: a successful spawn creates/updates "
-             "that card with workerSessionId + status=running (default: derive from alias/title)",
+             "that card with workerSessionId + status=running. Only --task or an alias that is itself "
+             "a task id (spawn t169) binds a card; a title mention only feeds the clause",
     )
     spawn.add_argument(
         "--no-report-clause",
@@ -11963,7 +13622,9 @@ def main():
     report.add_argument("--worker",
                         help="worker alias (targets.json) or session id; pass \"\" to unbind")
     report.add_argument("--round", dest="round_number", metavar="N", help="positive round number")
-    report.add_argument("--reporter", help="reporting session id (default: state.commanderSessionId)")
+    report.add_argument("--reporter",
+                        help="reporting session id (default: $DSH_SESSION_ID, else "
+                             "state.commanderSessionId)")
     report.add_argument("--force", action="store_true",
                         help="allow reviving a terminal card (passed/failed/paused) into running/verifying")
     report.add_argument("--strict-evidence", dest="strict_evidence", action="store_true",
@@ -12049,6 +13710,8 @@ def main():
                        help="consecutive sightings before the auto nudge (default 2)")
     sweep.add_argument("--no-nudge", dest="nudge", action="store_false",
                        help="count strikes but do not nudge the worker/commander")
+    sweep.add_argument("--stalled-minutes", dest="stalled_minutes", type=float, metavar="M",
+                       help="stalled-worker threshold in minutes (default 10 / FLEET_STALLED_MINUTES)")
     sweep.set_defaults(func=command_sweep, nudge=True)
     patrol = sub.add_parser(
         "patrol",
@@ -12056,6 +13719,8 @@ def main():
     )
     patrol.add_argument("--minutes", type=float,
                         help="unreported threshold in minutes (default FLEET_UNREPORTED_MINUTES or 10)")
+    patrol.add_argument("--stalled-minutes", dest="stalled_minutes", type=float, metavar="M",
+                        help="stalled-worker threshold in minutes (default 10 / FLEET_STALLED_MINUTES)")
     patrol.add_argument("--json", action="store_true", help="machine-readable output")
     patrol.add_argument("--task", action="append", metavar="T07",
                         help="only this task id (repeatable)")

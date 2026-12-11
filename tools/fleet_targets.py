@@ -386,35 +386,24 @@ def default_dest():
 
     Precedence mirrors ``tools/fleetd.py``: ``FLEET_WORKSPACES_FILE`` wins,
     otherwise ``<FLEET_WORKSPACE>/state/fleet_watch/targets.json`` where
-    ``FLEET_WORKSPACE`` falls back to ``config.core.workspace`` and then
-    ``HOME``; ``HOME`` is ``FLEET_HOME`` / ``config.core.home`` /
-    ``<DSH_HOME>/fleetcord``; ``DSH_HOME`` is ``DSH_HOME`` /
-    ``config.runner.dsh_home`` / ``~/.dsh``.
+    ``FLEET_WORKSPACE`` falls back to ``config.core.workspace`` and then to the
+    REPOSITORY ROOT, exactly like ``fleetd.FLEET_WORKSPACE``.
+
+    The repo root is the only correct default: ``sidecar-watchdog.py`` starts the
+    resident watch with ``FLEET_WORKSPACE=<repo root>``, so a ``$FLEET_HOME``
+    fallback made ``init`` write a registry that no watch/inbox/beat reads.
+    Installs that still keep the old ``$FLEET_HOME`` registry must re-init here
+    (or point ``FLEET_WORKSPACES_FILE`` at the old file).
     """
     override = os.environ.get("FLEET_WORKSPACES_FILE")
     if isinstance(override, str) and override.strip() != "":
         return os.path.expanduser(override.strip())
 
-    config = _load_config()
-    dsh_home = os.path.expanduser(
-        str(
-            os.environ.get("DSH_HOME")
-            or _config_value(config, "runner", "dsh_home")
-            or "~/.dsh"
-        )
-    )
-    home = os.path.expanduser(
-        str(
-            os.environ.get("FLEET_HOME")
-            or _config_value(config, "core", "home")
-            or os.path.join(dsh_home, "fleetcord")
-        )
-    )
     workspace = os.path.expanduser(
         str(
             os.environ.get("FLEET_WORKSPACE")
-            or _config_value(config, "core", "workspace")
-            or home
+            or _config_value(_load_config(), "core", "workspace")
+            or REPO_ROOT
         )
     )
     return os.path.join(workspace, "state", "fleet_watch", "targets.json")

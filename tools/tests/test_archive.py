@@ -42,7 +42,7 @@ class ArchiveTestBase(unittest.TestCase):
             name: getattr(fleetd, name)
             for name in ("HOME", "SESSIONS", "TARGETS_FILE", "SPAWN_PENDING")
         }
-        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.HOME = str(self.root / "dsh-fleet")
         fleetd.SESSIONS = str(self.root / "sessions")
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
         fleetd.SPAWN_PENDING = str(self.root / "spawn-pending.jsonl")
@@ -86,7 +86,7 @@ class ArchiveTestBase(unittest.TestCase):
         task = {
             "id": "T01",
             "title": "归档测试卡",
-            "workspace": "/work/w",
+            "workspace": "D:/w",
             "workerSessionId": "session-w1",
             "reporterSessionId": "session-commander",
             "status": "passed",
@@ -343,7 +343,7 @@ class TaskArchiveRestoreTest(unittest.TestCase):
         self.root = pathlib.Path(self._tmp.name)
         self._saved = {name: getattr(fleetd, name)
                        for name in ("HOME", "SESSIONS", "TARGETS_FILE", "SPAWN_PENDING")}
-        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.HOME = str(self.root / "dsh-fleet")
         fleetd.SESSIONS = str(self.root / "sessions")
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
         fleetd.SPAWN_PENDING = str(self.root / "spawn-pending.jsonl")

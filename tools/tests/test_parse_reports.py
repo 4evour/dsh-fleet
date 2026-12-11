@@ -245,17 +245,22 @@ class UpsertTests(TempHomeMixin):
             "workerSessionId": "session-old", "reporterSessionId": "session-commander",
             "status": "running", "round": 3, "updatedAt": "2026-01-01T00:00:00.000Z",
         }]
+        # A block for an OLDER round belongs to the previous worker: it is
+        # quarantined outright (applying it would let a stale report complete or
+        # rebind the round the operator just re-spawned).
+        stats = {}
         [task] = fleetd.upsert_reports(
             existing, [report(title="新标题", status="passed", round_number=2, passed=2, failed=0)],
-            "session-commander", "2026-02-02T00:00:00.000Z",
+            "session-commander", "2026-02-02T00:00:00.000Z", stats=stats,
         )
-        self.assertEqual(task["title"], "新标题")
-        self.assertEqual(task["status"], "passed")
+        self.assertEqual(task["title"], "旧标题")
+        self.assertEqual(task["status"], "running")
         self.assertEqual(task["workspace"], "/work/w")
         self.assertEqual(task["workerSessionId"], "session-old")
         self.assertEqual(task["reporterSessionId"], "session-commander")
-        self.assertEqual(task["round"], 2)
-        self.assertEqual(task["acceptance"], {"passed": 2, "failed": 0})
+        self.assertEqual(task["round"], 3)
+        self.assertEqual(stats.get("skipped_stale_round"), 1,
+                         "the older-round block is counted as quarantined")
 
         [bound] = fleetd.upsert_reports(
             [], [report(task_id="T09", status="running", round_number=1,

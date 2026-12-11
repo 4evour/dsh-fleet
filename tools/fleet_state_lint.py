@@ -3,7 +3,7 @@
 
 Why this exists (2026-11-26 UX audit, `docs/fleet-ux-audit-20261126.md`):
 the sidebar task cards are produced by a sidecar process that upserts
-`**汇报 · Txx …**` blocks into `~/.dsh/fleetcord/state.json`, while the plugin
+`**汇报 · Txx …**` blocks into `~/.dsh/dsh-fleet/state.json`, while the plugin
 serves that file and `tools/targets.json` supplies send aliases. The three
 stores drift silently: hidden session ids stop matching, worker sessions get
 deleted, duplicates appear, offsets fall behind. None of it raises an error
@@ -389,7 +389,7 @@ def check_logs(report):
     tail = read_text_lossy(WATCH_OUT).splitlines()[-400:]
     stamps = {}
     for line in tail:
-        match = re.match(r"\[([0-9]{2}:[0-9]{2}:[0-9]{2})\]", line)
+        match = re.match(r"\[(\d\d:\d\d:\d\d)\]", line)
         if match:
             stamps[match.group(1)] = stamps.get(match.group(1), 0) + 1
     dup = sum(1 for count in stamps.values() if count > 1)

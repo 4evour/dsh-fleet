@@ -1,5 +1,7 @@
 # 总监工简报（插件注入主对话的协议文本）v0.2
 
+> **状态：设计稿 / 计划（非生效规则）** —— 不构成约束。生效规则只有 `orchestrator-protocol.md`、`fleet-operator-playbook.md`、`mr-aicr-protocol.md`。
+
 > 用法：用户点「启动指挥台」后，插件把下面整段作为一条 plugin 来源的 user 消息静默追加进主对话（不开回合），并落盘标记。之后用户在原生 composer 里说目标，即按本协议工作。
 > 注入内容必须短（**≤1750 字**，`packages/dsh-fleet/scripts/build.mjs` 会硬校验，超一个字都构建失败），完整规则放 `docs/orchestrator-protocol.md`，这里只放模型每轮要记住的硬约束。
 
