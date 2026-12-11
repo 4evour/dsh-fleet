@@ -4,7 +4,7 @@
 
 数据源
   1) state/knowledge-lighthouse/index.md  —— 80 条分类索引（K01–K80）的标题与摘要
-  2) D:\\project-lighthouse\\docs\\**\\*.md —— 百科仓库正文（只读扫描，不写任何文件）
+  2) $LIGHTHOUSE_REPO/docs/**/*.md   —— 百科仓库正文（只读扫描，不写任何文件）
 
 用法
   python tools\\docs_lookup.py "doris 超时"
@@ -33,7 +33,9 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 RAW_BASE = "https://book.fofa.info/raw/"
-DEFAULT_REPO = Path(os.environ.get("LIGHTHOUSE_REPO", r"D:\project-lighthouse"))
+DEFAULT_REPO = Path(
+    os.environ.get("LIGHTHOUSE_REPO") or Path.home() / "project-lighthouse"
+)
 DEFAULT_INDEX = (
     Path(__file__).resolve().parent.parent
     / "state"
@@ -424,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             "排序：命中全部关键词 > 只命中部分词；同覆盖率内 标题 > 摘要 > 正文。\n"
             "单关键词即：标题命中 > 摘要命中 > 正文命中。\n"
             "无命中时给出建议关键词。--raw-only 只输出 /raw URL。\n"
-            "环境变量 LIGHTHOUSE_REPO 可覆盖本地仓库路径（默认 D:\\project-lighthouse）。"
+            "环境变量 LIGHTHOUSE_REPO 可覆盖本地仓库路径（默认 ~/project-lighthouse）。"
         ),
     )
     parser.add_argument("query", nargs="+", help="关键词，可多个，用空格分隔")
