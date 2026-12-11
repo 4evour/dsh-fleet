@@ -11,7 +11,9 @@ Usage:
     python tools/gate.py --repo ... --show                    # print the recorded head
 
 Exit code is review.py's exit code (0 approve, 2 request_changes/prelint fail,
-3 not reviewed), so callers keep the existing behaviour.
+3 not reviewed), so callers keep the existing behaviour. When the recorded head
+already equals the current head, the recorded verdict is replayed: a recorded
+request_changes stays exit 2 instead of being reported as a successful gate.
 """
 
 from __future__ import annotations
@@ -105,11 +107,22 @@ def main() -> int:
 
     cmd = [sys.executable, REVIEW, "--repo", repo, "--json", "--out", out,
            "--timeout", str(args.timeout_min)]
-    if last and last == head and not args.full:
+    recorded_exit = entry.get("exit")
+    if last and last == head and not args.full and recorded_exit in (0, 2):
+        # The recorded head already has a verdict: replay it instead of
+        # returning success. A request_changes head must stay request_changes
+        # until the code changes or the caller forces --full.
+        if recorded_exit == 2:
+            print("recorded review for the current head (%s) is request_changes (exit 2)" % head[:8])
+            print("use --full to re-review the whole MR anyway")
+            return 2
         print("nothing to review: the recorded head already equals the current head (%s)" % head[:8])
         print("use --full to re-review the whole MR anyway")
         return 0
-    incremental = bool(last) and not args.full and is_ancestor(repo, last, head)
+    # A legacy record without an exit (recorded before verdicts were stored)
+    # must not be read as an approve: re-review the head as a full baseline.
+    incremental = (bool(last) and not args.full and last != head
+                   and is_ancestor(repo, last, head))
     if incremental:
         cmd += ["--since", last]
     else:
