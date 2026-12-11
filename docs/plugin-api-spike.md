@@ -4,8 +4,8 @@
 
 - 调研人：api-spike（只读子代理）· 时间盒 40 分钟 · 2026-11-24
 - 目标：判断「本地三栏指挥台（左=子会话/任务卡片，中=主对话，右=选中子会话实时详情）」能否用一个自研 **client 插件**（可带 host 半边）实现。
-- 硬约束遵守情况：**未修改** `C:\Users\yichuancheng\.dsh` 下任何文件；未 `dsh plugin add`；未重启 DSH；未安装 npm 包。写入仅限本文件与 `D:\dsh-fleet\spike\`。
-- 证据来源：①profile 内已安装第三方插件的**完整 TS 源码**；②用自写 asar 解析器（`D:\dsh-fleet\spike\asar-ls.mjs`）从 `D:\dsh\resources\app.asar` 只读提取的宿主 `@deepseek-ai/dsh-client-*` **打包后 client.js** 与 **README.md**（asar 内**没有** `.d.ts`，已用 `node asar-ls.mjs list ... '.d.ts'` 验证为 0 条）；③本机 `~/.dsh` 目录结构。
+- 硬约束遵守情况：**未修改** `%USERPROFILE%\.dsh` 下任何文件；未 `dsh plugin add`；未重启 DSH；未安装 npm 包。写入仅限本文件与 `D:\dsh-fleet\spike\`。
+- 证据来源：①profile 内已安装第三方插件的**完整 TS 源码**；②用自写 asar 解析器（`D:\dsh-fleet\spike\asar-ls.mjs`）从 `<dsh-install>\resources\app.asar` 只读提取的宿主 `@deepseek-ai/dsh-client-*` **打包后 client.js** 与 **README.md**（asar 内**没有** `.d.ts`，已用 `node asar-ls.mjs list ... '.d.ts'` 验证为 0 条）；③本机 `~/.dsh` 目录结构。
 
 ---
 
@@ -36,7 +36,7 @@
 
 ### 1.2 证据
 - dshmarket 同时注册 main + 侧边栏行（第三方插件的标准写法，逐行可抄）：
-  `C:\Users\yichuancheng\.dsh\profiles\desktop\node_modules\dshmarket\src\client\index.ts:240-261`
+  `%USERPROFILE%\.dsh\profiles\desktop\node_modules\dshmarket\src\client\index.ts:240-261`
   ```ts
   const sidebarGate = createSectionGate(() => {
     const offPanel = ctx.slots.register({
@@ -159,10 +159,10 @@
 
 ## 5. 重启恢复：任务表 / 会话状态在哪、插件怎么读
 
-- 会话持久化（只读观察，未改）：`C:\Users\yichuancheng\.dsh\sessions\<编码后的工作区路径>\session-<uuid>\session.v4.jsonl.zstd`
-  实测命令：`Get-ChildItem C:\Users\yichuancheng\.dsh\sessions\--D-plannotator--` → `session-bb7ca6da-…`、`session-e66cd244-…`、`f88b0978-…`；会话目录内单文件 `session.v4.jsonl.zstd`（386,761 B）。
+- 会话持久化（只读观察，未改）：`%USERPROFILE%\.dsh\sessions\<编码后的工作区路径>\session-<uuid>\session.v4.jsonl.zstd`
+  实测命令：`Get-ChildItem %USERPROFILE%\.dsh\sessions\--D-plannotator--` → `session-bb7ca6da-…`、`session-e66cd244-…`、`f88b0978-…`；会话目录内单文件 `session.v4.jsonl.zstd`（386,761 B）。
   **目录本身已按工作区 cwd 分组**——正是需求里「按工作区文件夹分组」的天然数据源。
-- 其它状态（只读）：`C:\Users\yichuancheng\.dsh\storages\` 下有 `workspace.json`、`schedule.json`、`cost-meter\ledger.json`、`session_projcache\`（宿主服务各自持久化 JSON 的位置）。
+- 其它状态（只读）：`%USERPROFILE%\.dsh\storages\` 下有 `workspace.json`、`schedule.json`、`cost-meter\ledger.json`、`session_projcache\`（宿主服务各自持久化 JSON 的位置）。
 - 插件如何读（推荐，不碰文件）：
   1. client 侧：`ctx.sessions.list`（含 `cwd / running / pendingInteraction / displayTitle / origin / parentId`）+ `session` Remote 的 `list / events / projections`，重连自动重建（`...\dsh-api-session-controller\README.md:84-86`）。
   2. host 侧：`ctx.sessionPersistence.open(sessionId, 'read'|'write')` → `{header{cwd,agentPreset}, read(offset,length), close()}`，与 `stat(sessionId)` 只读头部、不解码日志：

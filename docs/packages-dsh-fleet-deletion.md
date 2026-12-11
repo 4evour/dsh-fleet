@@ -1,14 +1,14 @@
 # `packages/dsh-fleet` 文件“被删除”排查报告（只读）
 
 - 排查时间：2026-12-11 11:53–12:05（Asia/Shanghai）
-- 工作区：`D:\fleetcord`（只读；本报告是本次任务唯一新增文件，未修改任何既有文件，未 commit / push / restore）
+- 工作区：`<fleet-home>`（只读；本报告是本次任务唯一新增文件，未修改任何既有文件，未 commit / push / restore）
 - 结论置信度：高（有 12-08 18:49:50 的原始工具调用与成功输出；目录时间戳、profile 安装路径、公共仓库三方互证）
 
 ---
 
 ## 0. 结论（一句话）
 
-**不是误删，也不是 12-10/12-11 的 worker 干的；是 2026-12-08 18:49:50 由会话 `session-<redacted>` 执行 `Move-Item D:\dsh-fleet\packages\dsh-fleet → D:\dsh-fleet\packages\fleetcord` 的改名动作（dsh-fleet → fleetcord 开源改名的一部分），随后 12-09 09:47 整个工作区被 `robocopy` 复制为 `D:\fleetcord`。旧 git 索引仍跟踪 `packages/dsh-fleet`，所以 `git status` 显示 17 个 `D`；文件内容都在 `packages/fleetcord`（17/17 存在，其中 8 个字节完全相同、9 个是后续更新版），没有丢失。**
+**不是误删，也不是 12-10/12-11 的 worker 干的；是 2026-12-08 18:49:50 由会话 `session-<redacted>` 执行 `Move-Item D:\dsh-fleet\packages\dsh-fleet → D:\dsh-fleet\packages\fleetcord` 的改名动作（dsh-fleet → fleetcord 开源改名的一部分），随后 12-09 09:47 整个工作区被 `robocopy` 复制为 `<fleet-home>`。旧 git 索引仍跟踪 `packages/dsh-fleet`，所以 `git status` 显示 17 个 `D`；文件内容都在 `packages/fleetcord`（17/17 存在，其中 8 个字节完全相同、9 个是后续更新版），没有丢失。**
 
 ---
 
@@ -32,12 +32,12 @@
 | 2026-12-08 18:44:25 | 第一次 `Move-Item` 旧→新，并把 `package.json.name` 改成 `fleetcord` | `.tmp-session.jsonl` L23969–L23971（owner `session-a5812977…`） |
 | 2026-12-08 18:46:16 | **回滚**：`Move-Item` 新→旧，`package.json`、`cordis.patch.yml` 从 `.bak-rename` 还原 | `.tmp-session.jsonl` L24070–L24072 |
 | **2026-12-08 18:49:50** | **第二次 `Move-Item` 旧→新，成功**；输出 `目录 → packages/fleetcord`、`name: fleetcord`、`patch 含 dsh-fleet: False`；随后 profile 依赖与 bundles 改为 `fleetcord` | `.tmp-session.jsonl` L24166–L24183 |
-| 2026-12-09 09:47:11 | `Rename-Item D:\dsh-fleet D:\fleetcord` **失败**（访问被拒绝）；先把旧 `D:\fleetcord` 归档为 `D:\fleetcord-old-20261204` | `.tmp-session.jsonl` L27492–L27496 |
-| 2026-12-09 09:47:31 | 改用 `robocopy D:\dsh-fleet D:\fleetcord /E ...` 复制工作区 | `.tmp-session.jsonl` L27506–L27508 |
-| 2026-12-09 09:47:32 | `D:\fleetcord` 被创建 | `Get-Item D:\fleetcord` → `CreationTime=2026-12-09 09:47:32` |
+| 2026-12-09 09:47:11 | `Rename-Item D:\dsh-fleet <fleet-home>` **失败**（访问被拒绝）；先把旧 `<fleet-home>` 归档为 `<fleet-home>-old-20261204` | `.tmp-session.jsonl` L27492–L27496 |
+| 2026-12-09 09:47:31 | 改用 `robocopy D:\dsh-fleet <fleet-home> /E ...` 复制工作区 | `.tmp-session.jsonl` L27506–L27508 |
+| 2026-12-09 09:47:32 | `<fleet-home>` 被创建 | `Get-Item <fleet-home>` → `CreationTime=2026-12-09 09:47:32` |
 | 2026-12-09 10:23:20 | `git checkout`：`feat/fleet-next-phase → t344/public-sync`（`2bf2f1b`） | `git reflog --date=iso`；`.git/logs/HEAD` |
 | 2026-12-09 18:42:19 | HEAD 到 `c989c20`；此后再无 checkout/reset | `git reflog --date=iso` 顶部 |
-| 2026-12-10 10:11 起 | 多个 worker 在 `D:\fleetcord` 跑（T394/T396 等），**没有**移动/删除旧包 | `~/.dsh/sessions` 最早日志 12-10 10:12；定向扫描 0 命中 |
+| 2026-12-10 10:11 起 | 多个 worker 在 `<fleet-home>` 跑（T394/T396 等），**没有**移动/删除旧包 | `~/.dsh/sessions` 最早日志 12-10 10:12；定向扫描 0 命中 |
 | 2026-12-11 11:53 | 本报告 | — |
 
 ---
@@ -46,34 +46,34 @@
 
 ### E1. 状态行数：17 D，不是 19 D
 ```powershell
-git -C D:\fleetcord status --porcelain -- packages
+git -C <fleet-home> status --porcelain -- packages
 # 19 行：17 行 " D packages/dsh-fleet/..." + 2 行 "?? packages/dsh-skill-intent-restatement/" "?? packages/fleetcord/"
-git -C D:\fleetcord ls-files --deleted | Measure-Object -Line
+git -C <fleet-home> ls-files --deleted | Measure-Object -Line
 # 17
 ```
 
 ### E2. 旧路径确实在 HEAD 里，且没有 skip-worktree/sparse
 ```powershell
-git -C D:\fleetcord ls-tree -r HEAD --name-only -- packages/dsh-fleet | Measure-Object -Line
+git -C <fleet-home> ls-tree -r HEAD --name-only -- packages/dsh-fleet | Measure-Object -Line
 # 17
-git -C D:\fleetcord ls-files -v -- packages/dsh-fleet
+git -C <fleet-home> ls-files -v -- packages/dsh-fleet
 # 全部是 "H"（无 S 稀疏标记）
-git -C D:\fleetcord config --get core.sparseCheckout
+git -C <fleet-home> config --get core.sparseCheckout
 # False
 ```
 
 ### E3. 没有任何提交删除过这 17 个文件/目录
 ```powershell
-git -C D:\fleetcord log --diff-filter=D --stat -- packages/dsh-fleet
+git -C <fleet-home> log --diff-filter=D --stat -- packages/dsh-fleet
 # 只有 40ad634（2026-11-24 17:03）：删除 packages/dsh-fleet/build/client.js 1 个文件
-git -C D:\fleetcord log --all --diff-filter=D --oneline -- packages/dsh-fleet
+git -C <fleet-home> log --all --diff-filter=D --oneline -- packages/dsh-fleet
 # 同样只有 40ad634
 ```
 结论：目录级删除**从未进入 git 历史**，是纯工作区事件。
 
 ### E4. reflog 没有 reset / rm / clean
 ```powershell
-git -C D:\fleetcord reflog --date=iso -n 40
+git -C <fleet-home> reflog --date=iso -n 40
 # 顶部 c989c20 2026-12-09 18:42:19
 # 2026-12-09 10:23:20 checkout: moving from feat/fleet-next-phase to t344/public-sync
 # 其余全是 commit，没有 reset/checkout -- . / rm
@@ -81,14 +81,14 @@ git -C D:\fleetcord reflog --date=iso -n 40
 
 ### E5. 目录时间戳：mtime 早于创建时间，说明是“带时间戳的复制”，且删除发生在复制之前
 ```powershell
-Get-Item D:\fleetcord, D:\fleetcord\packages | Select-Object CreationTime, LastWriteTime
-# D:\fleetcord            CreationTime 2026-12-09 09:47:32
-# D:\fleetcord\packages   CreationTime 2026-12-09 09:48:01  LastWriteTime 2026-12-08 18:49:50
+Get-Item <fleet-home>, <fleet-home>\packages | Select-Object CreationTime, LastWriteTime
+# <fleet-home>            CreationTime 2026-12-09 09:47:32
+# <fleet-home>\packages   CreationTime 2026-12-09 09:48:01  LastWriteTime 2026-12-08 18:49:50
 ```
 `packages` 的 `LastWriteTime = 2026-12-08 18:49:50` **正好等于** E6 中 `Move-Item` 成功事件的时间；且早于它自己的 `CreationTime`（12-09 09:48:01），证明该时间戳是 12-09 robocopy 从源目录带过来的。删除/改名子目录会更新父目录 mtime，因此 **12-09 09:48 之后 `packages` 下没有再发生增删**，12-10/12-11 的会话不可能造成这次删除。
 
 ### E6. 直接证据：12-08 18:49:50 的 `Move-Item` 与会话 id
-`D:\fleetcord\.tmp-session.jsonl`（48,692,473 字节，27,572 行，2026-12-04 14:12:25 → 2026-12-09 09:53:08）是 12-09 前后主会话的解压日志，保留了 `~/.dsh/sessions` 里已缺失的 12-08/12-09 记录。
+`<fleet-home>\.tmp-session.jsonl`（48,692,473 字节，27,572 行，2026-12-04 14:12:25 → 2026-12-09 09:53:08）是 12-09 前后主会话的解压日志，保留了 `~/.dsh/sessions` 里已缺失的 12-08/12-09 记录。
 
 ```text
 L23969 2026-12-08 18:44:25  pwsh  Move-Item $old $new   # 第一次
@@ -103,8 +103,8 @@ L24169 tool/result:
 L24183 tool/result:
        "=== 1) 包能否被 Node 解析并 import ==="
        "OK exports: BRIEFING_VERSION,CLAIMED_NOTIFY_STATES,..."
-L27492 2026-12-09 09:47:11  Rename-Item 'D:\dsh-fleet' 'D:\fleetcord'  # 失败：访问被拒绝
-L27507 2026-12-09 09:47:31  robocopy 'D:\dsh-fleet' 'D:\fleetcord' /E ...
+L27492 2026-12-09 09:47:11  Rename-Item 'D:\dsh-fleet' '<fleet-home>'  # 失败：访问被拒绝
+L27507 2026-12-09 09:47:31  robocopy 'D:\dsh-fleet' '<fleet-home>' /E ...
 ```
 
 关键命令原文（节选，路径与变量名保持原样）：
@@ -125,7 +125,7 @@ if((Test-Path $old) -and -not (Test-Path $new)){ Move-Item $old $new; "  目录 
 另外 `packages/fleetcord/package.json` 的 `name=fleetcord`、`repository=https://github.com/4evour/fleetcord.git`；目录里保留了 `*.bak-rename`（2026-11-24 的改名备份）。
 
 ### E8. 运行中的 DSH 已指向新路径
-`C:\Users\yichuancheng\.dsh\profiles\desktop\package.json`：
+`%USERPROFILE%\.dsh\profiles\desktop\package.json`：
 ```json
 "dependencies": { "fleetcord": "file:D:/fleetcord/packages/fleetcord" }
 "dsh": { "profile": { "bundles": ["...", "fleetcord", "..."] } }
@@ -133,7 +133,7 @@ if((Test-Path $old) -and -not (Test-Path $new)){ Move-Item $old $new; "  目录 
 `node_modules/fleetcord` 存在（2026-12-10 10:33 安装）。即当前 Fleet 面板加载的是 `packages/fleetcord`。
 
 ### E9. 仓库根脚本也已指向新路径
-`D:\fleetcord\package.json`（**untracked**，来自公共仓库布局）：
+`<fleet-home>\package.json`（**untracked**，来自公共仓库布局）：
 ```json
 "test:bundle": "node --test \"packages/fleetcord/tests/*.test.mjs\"",
 "check:bundle": "node packages/fleetcord/scripts/build.mjs --check"
@@ -150,9 +150,9 @@ $srcCandidates = @(
 公共仓库 `b9993db`（2026-12-09 15:27，`fix(tools): warn on dsh-fleet migration leftovers instead of silently failing (#T344)`）新增的逻辑更明确：**如果 `packages\dsh-fleet` 仍存在，提示“旧包残留（迁移未完成）”**。也就是“旧目录不存在”才是迁移完成态。
 
 ### E11. 公共仓库与 GitHub 远端
-- `D:\fleetcord-pub` 是 `https://github.com/4evour/fleetcord.git` 的克隆，`git status --porcelain -- packages` 为空；`origin/main` 的 `packages` 树是 **20 个文件全部在 `packages/fleetcord/`**（无 `packages/dsh-fleet`）。
+- `<fleet-public-clone>` 是 `https://github.com/4evour/fleetcord.git` 的克隆，`git status --porcelain -- packages` 为空；`origin/main` 的 `packages` 树是 **20 个文件全部在 `packages/fleetcord/`**（无 `packages/dsh-fleet`）。
 - 公共仓库关键提交：`7026e2c`（2026-12-02，fleetcord v0.1.0）、`37d6baf`（2026-12-08 20:25，`chore(fleetcord): 同步本地实现（插件改名 fleetcord…） (#17)`）。
-- `git ls-remote --heads` 同时请求 `4evour/dsh-fleet` 与 `4evour/fleetcord`，返回的 head 哈希**完全一致** → GitHub 已把旧仓库名重定向到新仓库。当前 `D:\fleetcord` 的 `origin` 仍写着旧 URL，`origin/main`（`2bf2f1b`，2026-12-04）是未 fetch 的旧引用。
+- `git ls-remote --heads` 同时请求 `4evour/dsh-fleet` 与 `4evour/fleetcord`，返回的 head 哈希**完全一致** → GitHub 已把旧仓库名重定向到新仓库。当前 `<fleet-home>` 的 `origin` 仍写着旧 URL，`origin/main`（`2bf2f1b`，2026-12-04）是未 fetch 的旧引用。
 
 ### E12. 12-10/12-11 的 worker 会话没有相关破坏动作
 - `~/.dsh/sessions` 共 59 份日志，最早 2026-12-10 10:12；12-08/12-09 的日志不在这里（所以 E6 用 `.tmp-session.jsonl`）。
@@ -198,7 +198,7 @@ $srcCandidates = @(
 
 **推荐处理：承认改名，不要恢复。**
 1. 若要修 git 账：在允许写的工作副本里 `git add -A -- packages`（记录 17 D + 新目录），提交 `refactor: rename packages/dsh-fleet to packages/fleetcord`；随后把上表旧引用改到 `packages/fleetcord`，并删掉 `check-fleetcord-install.ps1:42` 的旧兜底（或保留但加注释）。
-2. 更省事：这个 `D:\fleetcord` 是旧 `dsh-fleet` 仓库的克隆（`origin` 仍指旧名），而团队已在用公共 `4evour/fleetcord`；直接以 `D:\fleetcord-pub`（或重新 clone `4evour/fleetcord`）为准，别在这个旧克隆里补历史。
+2. 更省事：这个 `<fleet-home>` 是旧 `dsh-fleet` 仓库的克隆（`origin` 仍指旧名），而团队已在用公共 `4evour/fleetcord`；直接以 `<fleet-public-clone>`（或重新 clone `4evour/fleetcord`）为准，别在这个旧克隆里补历史。
 
 ---
 
@@ -206,27 +206,27 @@ $srcCandidates = @(
 
 1. **`git restore` 恢复旧路径（仅取证/临时，不推荐长期保留）**
    ```powershell
-   git -C D:\fleetcord restore --source=HEAD --worktree -- packages/dsh-fleet
-   git -C D:\fleetcord ls-files packages/dsh-fleet | Measure-Object -Line   # 应为 17
+   git -C <fleet-home> restore --source=HEAD --worktree -- packages/dsh-fleet
+   git -C <fleet-home> ls-files packages/dsh-fleet | Measure-Object -Line   # 应为 17
    ```
    注意：这会重新生成旧名字的重复包；验证完应删除，且**不要 commit**。本任务只读，未执行。
 
 2. **从 GitHub 拉回**
    ```powershell
-   git clone https://github.com/4evour/fleetcord.git D:\fleetcord-restore
+   git clone https://github.com/4evour/fleetcord.git <restore-dir>
    # 旧 URL https://github.com/4evour/dsh-fleet.git 会 301 到新仓库（已用 ls-remote 验证两边 head 相同）
    ```
    当前 `main` 里是 `packages/fleetcord`（20 个文件），**没有**旧路径；要旧路径只能取旧提交（如本仓库 HEAD `c989c20` 或 `origin/main` 旧引用 `2bf2f1b`）：
    ```powershell
-   git -C D:\fleetcord archive c989c20 packages/dsh-fleet | tar -x -C D:\fleetcord-restore-old
+   git -C <fleet-home> archive c989c20 packages/dsh-fleet | tar -x -C <restore-dir>-old
    ```
    （`git archive` 只读，不会改工作区。）
 
 3. **确认已改名后补一个提交（推荐）**
    ```powershell
    # 在允许写的工作副本执行；本任务未执行
-   git -C D:\fleetcord add -A -- packages
-   git -C D:\fleetcord commit -m "refactor(package): rename packages/dsh-fleet to packages/fleetcord"
+   git -C <fleet-home> add -A -- packages
+   git -C <fleet-home> commit -m "refactor(package): rename packages/dsh-fleet to packages/fleetcord"
    ```
    这会把 17 个 D 与新包目录记成一次 rename，git 状态恢复干净；随后修 §4 的过期文档。若不想污染旧仓库，就在 `4evour/fleetcord` 的克隆里继续，把这个旧克隆归档。
 

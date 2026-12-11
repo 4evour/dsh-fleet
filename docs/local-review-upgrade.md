@@ -2,7 +2,7 @@
 
 - 任务：T396
 - 日期：2026-12-11
-- 工作区：`D:\fleetcord`（只在 `state\ref-webhooks\` 与 `docs\` 下产出；未改 `D:\local-review\review.py`、未改 `tools\gate.py`、未改业务仓库、未 commit/push）
+- 工作区：`<fleet-home>`（只在 `state\ref-webhooks\` 与 `docs\` 下产出；未改 `D:\local-review\review.py`、未改 `tools\gate.py`、未改业务仓库、未 commit/push）
 - 上游只读克隆：`state\ref-webhooks\repo`，`main` @ `16400d1fd4d6eb5c37ebff0b4e58946f368a6510`（2026-12-10 21:29，HTTPS + 本机既有 git 凭据，全程未打印/落盘任何 token）
 
 ---
@@ -23,10 +23,10 @@
 | 上游通用 | `/code-review-by-mr` 退为**纯手动**；pi `gpt-5.6-sol` + `--thinking high`，单次 30 分钟 | `.agents/skills/code-review-by-mr/SKILL.md:25-58`；`internal/pi/client.go:489-536`；`internal/config/config.go:100-119` |
 | 本地链路 | `tools/gate.py`（141 行）→ `D:\local-review\review.py`（3123 行）→ 单次 `code-review-by-mr` + `deepseek-v4.1-flash` + `thinking=max` + 60 分钟默认超时 | `tools/gate.py:64-137`；`D:\local-review\review.py:45-65,2013-2067,2752-2767` |
 | 本地实测 | 3 文件（用户口径 87 行前端 diff，日志未记行数）：`1121.7s`，verdict `request_changes`（1 blocking / 1 suggestion），prelint PASS | `state/gate-diagnose/gate-20261211-104706.log:7-14` |
-| 本地复用源 | `D:\webhook` pin `e4e3e9b`（2026-12-03 11:21），其 `git status` 自述落后 17 个提交；通用 SKILL/检查表与上游 HEAD **字节一致**，前端 skill 仅差 1 行（版本过期标记措辞） | `git -C D:\webhook log -1`；`git diff --no-index` 两个 SKILL.md |
+| 本地复用源 | `<webhook-repo>` pin `e4e3e9b`（2026-12-03 11:21），其 `git status` 自述落后 17 个提交；通用 SKILL/检查表与上游 HEAD **字节一致**，前端 skill 仅差 1 行（版本过期标记措辞） | `git -C <webhook-repo> log -1`；`git diff --no-index` 两个 SKILL.md |
 | 本地孤儿资产 | `D:\local-review\rules\40-frontend.md`（12.8KB，2026-11-20，来自上游前端 SKILL 摘要）**零代码引用**：`grep -r "40-frontend" *.py` 无命中 | `D:\local-review\rules\40-frontend.md:1-3`；全目录 grep |
 
-> 结论性事实：本地并不是「上游改了什么没跟上」，而是**上游 12-03 23:26 切了架构**（`06195fa`：pipeline 自动审查切换到 CR Beta、前端独立分流），本地复用源 `D:\webhook` 停在 12-03 11:21，**差 12 小时**，于是本地仍然镜像「所有仓库都用 code-review-by-mr」的旧架构。
+> 结论性事实：本地并不是「上游改了什么没跟上」，而是**上游 12-03 23:26 切了架构**（`06195fa`：pipeline 自动审查切换到 CR Beta、前端独立分流），本地复用源 `<webhook-repo>` 停在 12-03 11:21，**差 12 小时**，于是本地仍然镜像「所有仓库都用 code-review-by-mr」的旧架构。
 
 ---
 
@@ -165,7 +165,7 @@ Note Hook 手动命令
 ### Step 0 — 校验只读克隆（任何时候先做）
 
 ```powershell
-$repo = 'D:\fleetcord\state\ref-webhooks\repo'
+$repo = '<fleet-home>\state\ref-webhooks\repo'
 git -C $repo fetch --quiet origin
 git -C $repo log -1 --format='%H %ci %s'
 git -C $repo status -sb
@@ -174,20 +174,20 @@ git -C $repo status -sb
 ### Step 1 — 重建「前端专项 overlay」（幂等）
 
 ```powershell
-& D:\fleetcord\state\ref-webhooks\overlay\rebuild.ps1
+& <fleet-home>\state\ref-webhooks\overlay\rebuild.ps1
 # 期望：SKILL.md=768+40=808 lines，并打印两个环境变量
 ```
 
 ### Step 2 — dry-run 验证（不调模型，0 成本）
 
 ```powershell
-& D:\fleetcord\state\ref-webhooks\overlay\run-review-frontend.ps1 `
-  -Repo D:\fofa-frontend-v5\.wt-4072 -Since 979b2924 `
+& <fleet-home>\state\ref-webhooks\overlay\run-review-frontend.ps1 `
+  -Repo <frontend-repo>\.wt-4072 -Since 979b2924 `
   -Thinking high -Timeout 20 -DryRun `
-  -Out D:\fleetcord\state\ref-webhooks\dry-20261211
+  -Out <fleet-home>\state\ref-webhooks\dry-20261211
 
 # 检查生成的提示词确实指向 overlay 与只读克隆：
-Select-String -Path D:\fleetcord\state\ref-webhooks\dry-20261211\code-review-by-mr\prompt.txt `
+Select-String -Path <fleet-home>\state\ref-webhooks\dry-20261211\code-review-by-mr\prompt.txt `
   -Pattern '服务仓库根目录|技能/检查表兼容目录|技能入口'
 ```
 
@@ -197,19 +197,19 @@ Select-String -Path D:\fleetcord\state\ref-webhooks\dry-20261211\code-review-by-
 
 ```powershell
 # A：小 diff 降档
-& D:\fleetcord\state\ref-webhooks\overlay\run-review-frontend.ps1 `
-  -Repo D:\fofa-frontend-v5\.wt-4072 -Since 979b2924 `
+& <fleet-home>\state\ref-webhooks\overlay\run-review-frontend.ps1 `
+  -Repo <frontend-repo>\.wt-4072 -Since 979b2924 `
   -Thinking high -Timeout 20 -Prelint `
-  -Out D:\fleetcord\state\ref-webhooks\ab-high-20261211
+  -Out <fleet-home>\state\ref-webhooks\ab-high-20261211
 
 # B：保持最高档
-& D:\fleetcord\state\ref-webhooks\overlay\run-review-frontend.ps1 `
-  -Repo D:\fofa-frontend-v5\.wt-4072 -Since 979b2924 `
+& <fleet-home>\state\ref-webhooks\overlay\run-review-frontend.ps1 `
+  -Repo <frontend-repo>\.wt-4072 -Since 979b2924 `
   -Thinking max -Timeout 30 -Prelint `
-  -Out D:\fleetcord\state\ref-webhooks\ab-max-20261211
+  -Out <fleet-home>\state\ref-webhooks\ab-max-20261211
 
 # 对比（elapsed 在 overlay\logs\review-*.log 与各 review.json 里）
-Select-String -Path D:\fleetcord\state\ref-webhooks\ab-*\review.json -Pattern 'blocking|verdict'
+Select-String -Path <fleet-home>\state\ref-webhooks\ab-*\review.json -Pattern 'blocking|verdict'
 ```
 
 > 注意：`run-review-frontend.ps1` **不写** `state\gate-diagnose\reviewed.json`，所以不会改变 `gate.py` 的增量基线；跑多少次都不影响既有门禁记录。
@@ -218,7 +218,7 @@ Select-String -Path D:\fleetcord\state\ref-webhooks\ab-*\review.json -Pattern 'b
 
 ```powershell
 # 备份
-Copy-Item D:\fleetcord\tools\gate.py D:\fleetcord\tools\gate.py.bak-20261211-pre-frontend
+Copy-Item <fleet-home>\tools\gate.py <fleet-home>\tools\gate.py.bak-20261211-pre-frontend
 
 # 改 2 处（需 review.py 先支持 --phase，本轮未做）：
 # 1) argparse 增加：  ap.add_argument("--phase", choices=["", "frontend"], default="")
@@ -226,11 +226,11 @@ Copy-Item D:\fleetcord\tools\gate.py D:\fleetcord\tools\gate.py.bak-20261211-pre
 # 在 review.py 落地前，用 Step 3 的 overlay 方式即可，不需要改 gate.py。
 
 # 改完校验
-python -m py_compile D:\fleetcord\tools\gate.py
-python D:\fleetcord\tools\gate.py --repo D:\fofa-frontend-v5\.wt-4072 --show
+python -m py_compile <fleet-home>\tools\gate.py
+python <fleet-home>\tools\gate.py --repo <frontend-repo>\.wt-4072 --show
 
 # 回滚
-Copy-Item D:\fleetcord\tools\gate.py.bak-20261211-pre-frontend D:\fleetcord\tools\gate.py -Force
+Copy-Item <fleet-home>\tools\gate.py.bak-20261211-pre-frontend <fleet-home>\tools\gate.py -Force
 ```
 
 > 结论：**今天不需要改 `gate.py` 就能用前端专项**（走 `run-review-frontend.ps1`）；要让 `gate.py` 成为唯一入口，才需要 `review.py --phase` + `gate.py --phase` 两处小改，属于下一轮。
@@ -239,7 +239,7 @@ Copy-Item D:\fleetcord\tools\gate.py.bak-20261211-pre-frontend D:\fleetcord\tool
 
 ```powershell
 # 先在命令行验证（0 行代码）：
-python D:\local-review\review.py --repo D:\fofa-frontend-v5\.wt-4072 --since 979b2924 `
+python D:\local-review\review.py --repo <frontend-repo>\.wt-4072 --since 979b2924 `
   --prelint --thinking high --timeout 20 --json
 
 # 若确认有效，再在 gate.py 加透传（示例逻辑，本轮不落）：
@@ -257,12 +257,12 @@ python D:\local-review\review.py --repo D:\fofa-frontend-v5\.wt-4072 --since 979
 ### Step 6 — 规则同步节奏（每周或上游发版后）
 
 ```powershell
-$repo = 'D:\fleetcord\state\ref-webhooks\repo'
+$repo = '<fleet-home>\state\ref-webhooks\repo'
 $old  = git -C $repo rev-parse HEAD
 git -C $repo pull --ff-only origin main
 $new  = git -C $repo rev-parse HEAD
 git -C $repo diff --stat "$old..$new" -- .agents/skills/frontend-code-review docs/cr-beta.md docs/webhook-trigger-standard.md
-& D:\fleetcord\state\ref-webhooks\overlay\rebuild.ps1
+& <fleet-home>\state\ref-webhooks\overlay\rebuild.ps1
 ```
 
 ### Step 7 — 回滚（全部可逆）
@@ -273,7 +273,7 @@ Remove-Item Env:LOCAL_REVIEW_COMPAT_DIR -ErrorAction SilentlyContinue
 Remove-Item Env:LOCAL_REVIEW_WEBHOOK_ROOT -ErrorAction SilentlyContinue
 
 # 彻底删除试产物（不影响 gate.py / review.py）
-Remove-Item -Recurse -Force D:\fleetcord\state\ref-webhooks\overlay
+Remove-Item -Recurse -Force <fleet-home>\state\ref-webhooks\overlay
 ```
 
 ---
@@ -302,7 +302,7 @@ Remove-Item -Recurse -Force D:\fleetcord\state\ref-webhooks\overlay
 | 把 CR Beta 整套搬到本地 | 需要 Memdoor/ACP + Linux 隔离容器 + 独立看板服务（`docs/cr-beta.md:3,22-33`），本地 Windows 跑不起来；且它解决的是「多人多仓自动审查」，不是「一个人 push 前自查」 |
 | 换掉 `deepseek-v4.1-flash` 去对齐 `gpt-6.1-sol` | 模型是可替换项，本地已按用户要求只用 DeepSeek；问题在规则与档位，不在模型品牌 |
 | 引入「前端仓库只跑前端规则」的硬分流 | 本地是单次调用，通用 + 前端叠加更全；硬分流会让前端 MR 丢掉权限/契约/测试有效性等通用项 |
-| 直接 `git pull` `D:\webhook` | 上游已删除本地 review 依赖的 6 个 Python 脚本，pull 后 `review.py` 会找不到脚本；本地靠 `webhook-compat` 兜底（`webhook-compat\README.md`）。要升级就升级 `state\ref-webhooks\repo` 这个只读克隆，再 rebuild overlay |
+| 直接 `git pull` `<webhook-repo>` | 上游已删除本地 review 依赖的 6 个 Python 脚本，pull 后 `review.py` 会找不到脚本；本地靠 `webhook-compat` 兜底（`webhook-compat\README.md`）。要升级就升级 `state\ref-webhooks\repo` 这个只读克隆，再 rebuild overlay |
 
 ---
 
