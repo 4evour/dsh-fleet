@@ -1135,7 +1135,7 @@ def guard_spawn_cwd(prompt, cwd, enabled=True):
     if not os.path.isdir(cwd_norm):
         print(
             "spawn: --cwd 不存在或不是目录，拒绝派单：%s\n"
-            "  建议: 先创建/确认工作区（代码任务用对应 worktree，工具/文档任务用 D:\\fleetcord）。"
+            "  建议: 先创建/确认工作区（代码任务用对应 worktree，工具/文档任务用工具仓根目录）。"
             % cwd_norm,
             file=sys.stderr,
         )
@@ -1159,7 +1159,7 @@ def guard_spawn_cwd(prompt, cwd, enabled=True):
             "  --cwd      : %s（解析后：%s）\n"
             "  【工作区】  : %s（解析后：%s）\n"
             "  建议: 按 lead 对任务性质的判断，把两者写成同一个绝对路径——代码任务用对应\n"
-            "        worktree（如 D:\\backend\\.wt-m1），工具/文档/巡检用 D:\\fleetcord，\n"
+            "        worktree（如 D:\\backend\\.wt-m1），工具/文档/巡检用工具仓根目录，\n"
             "        评审工具用 D:\\local-review。确认只是排障时才加 --no-cwd-guard。"
             % (str(cwd).strip(), cwd_norm, primary, primary_norm),
             file=sys.stderr,
