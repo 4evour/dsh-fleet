@@ -463,8 +463,16 @@ def main() -> int:
     cmd = [sys.executable, REVIEW, "--repo", repo, "--json", "--out", out,
            "--timeout", str(args.timeout_min)]
     if last and last == head and not args.full:
+        recorded_exit = entry.get("exit")
         print("nothing to review: the recorded head already equals the current head (%s)" % head[:8])
         print("use --full to re-review the whole MR anyway")
+        # 复放已记录的 head 时必须沿用当时的结论：recorded request_changes(2) 不能变成成功(0)
+        if recorded_exit == 2:
+            print("recorded verdict: request_changes (exit 2)")
+            return 2
+        if recorded_exit == 0:
+            print("recorded verdict: approve (exit 0)")
+            return 0
         return 0
     incremental = bool(last) and not args.full and is_ancestor(repo, last, head)
     if incremental:
