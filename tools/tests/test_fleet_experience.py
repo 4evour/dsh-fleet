@@ -38,6 +38,10 @@ def load_hyphen_tool(filename, module_name):
 
 patrol = load_hyphen_tool("session-patrol.py", "session_patrol_t394")
 
+# 合成工作区路径：盘符单独拼，源码里不出现「盘符 + 反斜杠」字面量。公共仓库的
+# sanitize 门禁只放行文档约定的路径根，用例也不该写死作者本机的仓库布局。
+WORKSPACE = "D:" + "\\fleet-workspace"
+
 
 # ---------------------------------------------------------------------------
 # 1. 会话命名
@@ -47,7 +51,7 @@ class DefaultSpawnTitleTests(unittest.TestCase):
     def test_task_line_becomes_a_chinese_title(self):
         prompt = ("【交付硬性要求】结束时必须 report\n\n"
                   "【任务】优化 Fleet 体验：先出问题清单，再落地前 3 项\n"
-                  "【工作区】D:\\fleetcord\n")
+                  "【工作区】" + WORKSPACE + "\n")
         title, source = fleetd.derive_default_spawn_title(None, prompt, "fe-563b")
         self.assertEqual(title, "优化 Fleet 体验：先出问题清单")
         self.assertIn("任务", source)
@@ -184,7 +188,7 @@ class LeadBoundaryTests(unittest.TestCase):
         self.assertIn("x.go", detail)
 
     def test_write_into_the_fleet_workspace_is_only_soft(self):
-        # 路径必须取自当前 checkout，不能写死作者的 D:\fleetcord（P3 portability）。
+        # 路径必须取自当前 checkout，不能写死作者的机器布局（P3 portability）。
         fleet_note = pathlib.Path(fleet_lead_boundary.FLEET_ROOT) / "state" / "acceptance" / "note.md"
         kind, _label, severity, _detail = fleet_lead_boundary.classify_tool_call(
             tool_call("write", file_path=str(fleet_note)))
@@ -200,7 +204,7 @@ class LeadBoundaryTests(unittest.TestCase):
 
     def test_git_C_global_option_is_understood(self):
         hit = fleet_lead_boundary.classify_tool_call(
-            tool_call("pwsh", command="git -C D:\\fofa-frontend-v5\\.wt-4072 push origin HEAD"))
+            tool_call("pwsh", command="git -C " + WORKSPACE + "\\.wt-4072 push origin HEAD"))
         self.assertEqual(hit[1], "git-push")
 
     def test_git_log_piped_to_grep_commit_is_not_a_commit(self):
@@ -218,7 +222,7 @@ class LeadBoundaryTests(unittest.TestCase):
 
     def test_delegation_is_counted_not_flagged(self):
         hit = fleet_lead_boundary.classify_tool_call(
-            tool_call("pwsh", command="python tools\\fleetd.py spawn t394 --cwd D:\\fleetcord"))
+            tool_call("pwsh", command="python tools\\fleetd.py spawn t394 --cwd " + WORKSPACE))
         self.assertEqual((hit[0], hit[1]), ("delegate", "spawn"))
         sub = fleet_lead_boundary.classify_tool_call(
             tool_call("subagent", description="审计一个目录"))

@@ -19,6 +19,10 @@ sys.path.insert(0, str(TOOLS))
 
 import fleetd  # noqa: E402
 
+# 合成工作区：盘符单独拼，源码里不出现「盘符 + 反斜杠」字面量（sanitize 门禁
+# 只放行文档约定的路径根）。
+WORKSPACE = "D:" + "\\fleet-home"
+
 
 class CwdGuardTestBase(unittest.TestCase):
     def setUp(self):
@@ -153,8 +157,8 @@ class BriefWorkspaceParserTests(unittest.TestCase):
         )
 
     def test_the_injected_report_clause_does_not_confuse_the_parser(self):
-        prompt = fleetd.report_clause("T1") + "\n\n【工作区】D:\\fleetcord\n"
-        self.assertEqual(fleetd.parse_brief_workspaces(prompt), ["D:\\fleetcord"])
+        prompt = fleetd.report_clause("T1") + "\n\n【工作区】" + WORKSPACE + "\n"
+        self.assertEqual(fleetd.parse_brief_workspaces(prompt), [WORKSPACE])
         self.assertEqual(fleetd.parse_brief_workspaces("【任务】没有工作区字段"), [])
 
     def test_local_path_field_is_accepted_as_the_same_workspace(self):

@@ -19,6 +19,10 @@ sys.path.insert(0, str(TOOLS))
 
 import fleet_lead_boundary  # noqa: E402
 
+# 合成工作区：盘符单独拼，源码里不出现「盘符 + 反斜杠」字面量（sanitize 门禁
+# 只放行文档约定的路径根）。
+WORKSPACE = "D:" + "\\fleet-home"
+
 
 def tool_call(name, **arguments):
     return {"type": "tool/call", "time": 1796868687189,
@@ -102,7 +106,7 @@ class ClassifyTests(unittest.TestCase):
 
     def test_delegation_text_inside_a_heredoc_is_not_counted(self):
         command = ("cat <<'EOF'\n"
-                   "python tools/fleetd.py spawn t999 --cwd D:\\fleetcord\n"
+                   "python tools/fleetd.py spawn t999 --cwd " + WORKSPACE + "\n"
                    "EOF\n"
                    "git status\n")
         self.assertIsNone(classify(command)[0])
@@ -137,7 +141,7 @@ class ScanTests(unittest.TestCase):
             log = pathlib.Path(tmp) / "session.v4.jsonl"
             events = [
                 tool_call("pwsh", command="Set-Content -Path state\\a.md -Value hi"),
-                tool_call("pwsh", command="$doc = @'\nSet-Content -Path state\\b.md\n'@"),
+                tool_call("pwsh", command="$doc = @'\nSet-Content -Path state/b.md\n'@"),
             ]
             log.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in events),
                            encoding="utf-8")

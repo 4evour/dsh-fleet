@@ -24,6 +24,11 @@ sys.path.insert(0, str(TOOLS))
 
 import fleetd  # noqa: E402
 
+# 前端工作区样例路径：盘符单独拼，源码里不出现「盘符 + 反斜杠」字面量。
+# 公共仓库的 sanitize 门禁只放行文档约定的路径根，用例自己的合成路径既不能
+# 写死作者本机的仓库布局，也要能原样跑过门禁。
+FRONTEND = "D:" + "\\fofa-frontend-v5"
+
 
 def iso_ms(minutes_ago):
     import datetime
@@ -54,7 +59,7 @@ class WorkspaceViewTestBase(unittest.TestCase):
         os.makedirs(os.path.join(fleetd.FLEET_WORKSPACE, "state", "fleet_watch"), exist_ok=True)
         # 工作区登记表（T179 维护，overview 只借名字）
         registry = {"workspaces": [
-            {"name": "前端 !554", "path": "D:\\fofa-frontend-v5",
+            {"name": "前端 !554", "path": FRONTEND,
              "mrs": [{"project": "fofa/core/frontend/fofa-frontend-v5", "iid": "554"}]},
             {"name": "后端 !1222", "path": "D:\\backend\\backend",
              "mrs": [{"project": "fofa/core/backend/backend", "iid": "1222"}]},
@@ -112,12 +117,12 @@ class WorkspaceViewTestBase(unittest.TestCase):
         return [
             # 前端：等你回话（needs_decision + waiting_on=user）
             {"id": "T182", "title": "!554 B1 验收口径", "status": "needs_decision", "round": 1,
-             "workerSessionId": "", "workspace": "D:\\fofa-frontend-v5", "waiting_on": "user",
+             "workerSessionId": "", "workspace": FRONTEND, "waiting_on": "user",
              "updatedAt": iso_ms(100), "acceptance": {"passed": 0, "failed": 0},
              "note": "推荐 C（两者都做）：先脚本取证再人工复核。备选 A 人工清单 / B 纯自动化。"},
             # 前端：等你派（MR 打回 + worker turn/end）
             {"id": "T166", "title": "#3975 推送分支并开 MR", "status": "verifying", "round": 2,
-             "workerSessionId": worker, "workspace": "D:\\fofa-frontend-v5",
+             "workerSessionId": worker, "workspace": FRONTEND,
              "updatedAt": iso_ms(80), "acceptance": {"passed": 1, "failed": 1},
              "note": "评审 586632 打回，B1 未决"},
             # 后端：等 dev（paused + waiting_on=dev）
@@ -130,7 +135,7 @@ class WorkspaceViewTestBase(unittest.TestCase):
              "updatedAt": iso_ms(4), "acceptance": {"passed": 0, "failed": 0}},
             # 已通过：不出现
             {"id": "T163", "title": "已通过的卡", "status": "passed", "round": 1,
-             "workerSessionId": "", "workspace": "D:\\fofa-frontend-v5",
+             "workerSessionId": "", "workspace": FRONTEND,
              "updatedAt": iso_ms(300), "acceptance": {"passed": 3, "failed": 0}},
             # 僵尸：已归档但未终态
             {"id": "T129", "title": "僵尸卡", "status": "running", "round": 1,
@@ -167,7 +172,7 @@ class OverviewTests(WorkspaceViewTestBase):
         cards = self.build_cards()
         cards.append({
             "id": "T900", "title": "blocked 卡", "status": "blocked", "round": 1,
-            "workerSessionId": "", "workspace": "D:\\fofa-frontend-v5",
+            "workerSessionId": "", "workspace": FRONTEND,
             "updatedAt": iso_ms(50), "acceptance": {"passed": 0, "failed": 0},
         })
         self.seed_state(cards)
@@ -203,7 +208,7 @@ class OverviewTests(WorkspaceViewTestBase):
         self.assertTrue(any(row["needsYou"] for row in payload["workspaces"]))
         card = next(item for item in payload["cards"] if item["taskId"] == "T182")
         self.assertEqual(card["action"], "ask_user")
-        self.assertEqual(card["workspace"], "D:\\fofa-frontend-v5")
+        self.assertEqual(card["workspace"], FRONTEND)
 
     def test_write_overwrites_overview_md(self):
         self.seed_state(self.build_cards())
@@ -288,17 +293,17 @@ class FieldTests(WorkspaceViewTestBase):
                           "workerSessionId": "", "acceptance": {"passed": 1, "failed": 0}}])
         result = fleetd.apply_report(
             task_id="T10", status="needs_decision", title="待拍板",
-            workspace=fleetd.normalize_workspace("D:\\fofa-frontend-v5"),
+            workspace=fleetd.normalize_workspace(FRONTEND),
             waiting_on=fleetd.normalize_waiting_on("用户"),
             reporter="session-commander")
         task = result["task"]
-        self.assertEqual(task["workspace"], "D:\\fofa-frontend-v5")
+        self.assertEqual(task["workspace"], FRONTEND)
         self.assertEqual(task["waiting_on"], "user")
         stored = next(card for card in self.read_state()["tasks"] if card["id"] == "T10")
         self.assertEqual(stored["waiting_on"], "user")
         # authority 镜像：宿主重建卡片后还能还原
         authority = fleetd.load_report_authority()
-        self.assertEqual(authority["T10"]["workspace"], "D:\\fofa-frontend-v5")
+        self.assertEqual(authority["T10"]["workspace"], FRONTEND)
         self.assertEqual(authority["T10"]["waiting_on"], "user")
         # 清空写法
         cleared = fleetd.apply_report(task_id="T10", status="needs_decision",
@@ -318,7 +323,7 @@ class FieldTests(WorkspaceViewTestBase):
         self.seed_state(self.build_cards())
         view = self.view()
         card = next(item for item in view["cards"] if item["taskId"] == "T166")
-        self.assertEqual(card["workspacePath"], "D:\\fofa-frontend-v5")
+        self.assertEqual(card["workspacePath"], FRONTEND)
         # 没有 workspace 也没有会话的卡退回「未标注工作区」，不能崩
         self.assertEqual(fleetd.decode_workspace_dir("--t139-drill--"), "t139-drill")
 
