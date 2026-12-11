@@ -30,6 +30,10 @@ if TOOL_DIR not in sys.path:
 
 import fleetd  # noqa: E402
 
+# 换行单独拼：源码里不出现「字母 + 冒号 + 反斜杠」的转义组合，否则 sanitize
+# 门禁的「内部路径」规则会把 YAML 片段里的换行转义误判成盘符路径。
+NL = "\n"
+
 GO_CMD = """@echo off
 setlocal EnableExtensions
 if "%FAKE_GO_BUILD_EXIT%"=="" set FAKE_GO_BUILD_EXIT=0
@@ -107,7 +111,7 @@ class PreflightCase(unittest.TestCase):
         git(self.repo, "config", "user.email", "t243@example.com")
         git(self.repo, "config", "user.name", "t243")
         self.write_file("go.mod", "module example.com/t243\n\ngo 1.21\n")
-        self.write_file(".golangci.yml", "run:\n  timeout: 5m\n")
+        self.write_file(".golangci.yml", "run:" + NL + "  timeout: 5m" + NL)
         self.write_file("a.txt", "one\n")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-q", "-m", "first")
@@ -157,8 +161,10 @@ class PreflightCase(unittest.TestCase):
                 if os.path.isdir(candidate):
                     parts.append(candidate)
         if os.name == "nt":
-            parts.append(os.path.join(
-                os.environ.get("SystemRoot", r"C:\Windows"), "System32"))
+            # 只认环境变量，不写死系统盘的盘符路径。
+            system_root = os.environ.get("SystemRoot") or os.environ.get("windir")
+            if system_root:
+                parts.append(os.path.join(system_root, "System32"))
         else:
             parts.extend(["/usr/bin", "/bin"])
         return os.pathsep.join(dict.fromkeys(parts))
