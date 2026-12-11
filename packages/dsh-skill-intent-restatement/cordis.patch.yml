@@ -1,0 +1,7 @@
+# 把一个技能目录注册进 DSH 的技能根，使它在所有会话里可用。
+# 目标行是 skill-filesystem：config 整体替换，所以要把需要的字段都重述一遍。
+- id: skill-filesystem
+  config:
+    includeDefaultRoots: true
+    customSkillDirs:
+      - D:\fleetcord\packages\dsh-skill-intent-restatement\skills

@@ -16,7 +16,7 @@ Usage
     python tools/fleet_task_archive.py --all-done --apply           # archive passed/failed cards
     python tools/fleet_task_archive.py --status passed --older-than-hours 24 --apply
     python tools/fleet_task_archive.py --ids T08,T09 --apply
-    python tools/fleet_task_archive.py --restore <fleet-home>/state/task-archive-<date>.json
+    python tools/fleet_task_archive.py --restore D:\\dsh-fleet\\state\\task-archive-20261126.json
 
 What it writes (only these three):
     <fleet-home>/state.json.bak-archive-<stamp>     byte copy of the pre-change state
@@ -313,7 +313,7 @@ def main(argv=None):
     parser.add_argument("--all-done", action="store_true", help="shortcut for --status passed,failed,cancelled")
     parser.add_argument("--older-than-hours", type=float, default=None,
                         help="only archive cards whose updatedAt is older than this (default: no age limit)")
-    parser.add_argument("--archive", help="archive file path (default <repo>/state/task-archive-<date>.json)")
+    parser.add_argument("--archive", help="archive file path (default <repo>/state/task-archive-YYYYMMDD.json)")
     parser.add_argument("--apply", action="store_true", help="write the change (default is dry-run)")
     parser.add_argument("--restore", metavar="ARCHIVE_FILE", help="merge archived tasks back into state.json")
     args = parser.parse_args(argv)

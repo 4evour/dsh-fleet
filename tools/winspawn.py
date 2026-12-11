@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Minimal hidden-window launcher for the Fleet sidecar tools.
 
-Vendored from a machine-local helper so
+Vendored 2026-11-28 from the machine-local `D:\\local-review\\winspawn.py` so
 `tools/` no longer imports code from outside the repository. Only the two
 functions the sidecars use are kept:
 

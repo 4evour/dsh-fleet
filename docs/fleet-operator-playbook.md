@@ -21,38 +21,107 @@ python tools\fleet_sidecar_guard.py --json      # verdict 应为 ok
 ## 2. 派活：`fleetd spawn`
 
 ```powershell
-python D:\dsh-fleet\tools\fleetd.py spawn t91 `
-  --cwd D:\dsh-fleet `
+python D:\fleetcord\tools\fleetd.py spawn t91 `
+  --cwd D:\fleetcord `
   --title "[T91] 文档校对" `
-  --prompt-file D:\dsh-fleet\.tmp\t91-task.md
+  --prompt-file D:\fleetcord\.tmp\t91-task.md
 ```
 
 - 先把任务书写到该文件：UTF-8，≤65536 字符；短任务可用 `--prompt "回复 ok"`。
 - 成功：退出 0，stdout `spawned t91 -> session-…`，`fleetd targets` 多一行。
-- 退出码：2 命令行用法错误；1 alias 冲突/cwd 等校验失败；3 宿主返回 `spawn/<code>`；4 宿主没排空（DSH 未运行/插件未部署）；5 会话已建但日志暂不可寻址。
+- 退出码：2 命令行用法错误；1 alias 冲突/cwd 等校验失败（含任务书【工作区】≠ `--cwd`，见 §2.0）；3 宿主返回 `spawn/<code>`；4 宿主没排空（DSH 未运行/插件未部署）；5 会话已建但日志暂不可寻址。
 - 退出 5：alias 已保留，别重复 spawn；查会话日志确认没收到任务书后，再直接 `send`，不要 `register` 抢 alias。
 - 重试同一请求用 `--reuse-session-id <原 session-id>`；`--force` 只用于确认旧 alias 废弃时。
+- `--title` **必填且必须中文人类可读**：别名只作内部标识，不给标题直接报错并给出建议标题（P1-2，2026-12-11）；`register` 的别名同样强制 `[a-z0-9][a-z0-9_-]{0,31}`，中文只能进标题。
+
+### 2.0 工作区强绑定（T368）
+
+`--cwd` 不是「能跑就行」的目录，而是 **lead 对任务性质的判断**；这个判断必须先写进任务书【工作区】，再原样传给 `spawn`。
+
+| 任务性质 | `--cwd` / 任务书【工作区】应写 |
+| --- | --- |
+| 改某仓库的代码 | 该仓库的**具体 worktree**，如 `D:\backend\.wt-m1`、`D:\fofa-frontend-v5\.wt-m1`；不要用上位仓 `D:\backend` / `D:\fofa-frontend-v5` 代替 |
+| 工具、文档、巡检 | 工具仓 `D:\fleetcord` |
+| 评审工具本身 | `D:\local-review` |
+
+硬规则（`spawn` 在写 queue / 占 alias **之前**校验）：
+
+1. **任务书【工作区】必须与 `--cwd` 完全一致**：按 `os.path.normcase(os.path.abspath(...))` 比较；任务书写多个路径时，**第一个必须是 cwd**，其余只作提示；跨仓库任务要在正文写明「其余仓库只读」。模板里的 `【本机路径】` 是同一字段的旧写法，guard 两个都认；新任务书统一写【工作区】。
+2. **worker 禁止自行新建目录当工作区**：开工目录只能是任务书第一个路径；需要临时目录时，先在任务书写明用途与路径，交付时清理。
+3. **仓库改动只允许落在指定 worktree 内**；跨目录写入必须在任务书里显式授权，没写就是不允许。
+4. **违反即拒绝派单**：退出码 1，报错打印 `--cwd` 与【工作区】两个解析结果和建议。不允许用「正文里写了」或口头约定代替参数。
+5. 旧任务书没有【工作区】字段：只警告放行（兼容），但 `--cwd` 仍必须存在且是目录；新任务书必须补该字段。
+
+`--cwd-guard` 默认开启；`--no-cwd-guard` 只关闭「路径一致性」校验（`--cwd` 存在性仍校验），仅用于排障/迁移。
+
+```powershell
+# 代码任务：任务书第一行必须是同一个 worktree
+python D:\fleetcord\tools\fleetd.py spawn t901 `
+  --cwd D:\backend\.wt-m1 `
+  --title "[T901] 示例" `
+  --prompt-file D:\fleetcord\.tmp\t901-task.md
+# 任务书里写：【工作区】`D:\backend\.wt-m1`（只允许在此工作）
+
+# 工具/文档任务：cwd 与【工作区】都写 D:\fleetcord
+python D:\fleetcord\tools\fleetd.py spawn t902 --cwd D:\fleetcord ...
+```
+
+#### 2.0.1 T368 回溯（2026-12-09，9 张卡）
+
+**结论：实际动手目录全部正确，追查未发现错分支/错目录改动。** 9 张卡的 session 初始 cwd 都是 `D:\fleetcord`，其中 5 张代码卡的实际落点是各自 worktree——今天靠 worker 按任务书正文 `cd` 兜住了；这正是要用 `--cwd-guard` 防的「未来漂移」，不是已发生的事故。分类按**实际动手目录**判定；`--cwd` 一列记录当时的 session 初始目录，它与任务书 worktree 不一致正是本任务要修的流程隐患。
+
+| 卡 | 任务性质 | 实际动手目录 · 分支/HEAD（证据） | 当初 spawn 的 `--cwd` | 分类 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| T352 | 前端 #4050 批量删除 | `D:\fofa-frontend-v5\.wt-m1` · feature/4050-m1-basic-delete · e6861cb0 | `D:\fleetcord` | 正确 | 任务书列了两个上位仓，新规下应把前端 worktree 写在第一位 |
+| T360 | 后端证书 #3982 | `D:\backend\.wt-min` · hotfix/3982-cert-history-min · 4262f5d0b | `D:\fleetcord` | 正确 | worker 已解绑，卡片当前无 `workerSessionId` |
+| T361 | dev 造数/脚本 | `D:\fleetcord`（state\perm-design-20261207\retest\t361-src） | `D:\fleetcord` | 正确 | 工具/数据任务 |
+| T362 | 后端 #4050 验收 chart | `D:\backend\.wt-acceptance` · feature/4050-acceptance · d08ef9763 | `D:\fleetcord` | 正确 | 任务书首路径是上位仓，新规下应把 `.wt-acceptance` 写在第一位 |
+| T363 | 后端 M3 脚本/开关 | `D:\backend\.wt-m3` · feature/4050-m3-release · aa1717050 | `D:\fleetcord` | 正确 | 任务书已写 `.wt-m3` |
+| T364 | dev 验收账号 | `D:\fleetcord`（state\acceptance\4050） | `D:\fleetcord` | 正确 | 工具/数据任务 |
+| T365 | 修 fleet 未上报误报 | `D:\fleetcord`（tools/fleetd.py + tests） | `D:\fleetcord` | 正确 | 工具任务 |
+| T366 | 后端 #4050 去开关 | `D:\backend\.wt-m1` · feature/4050-m1-delete-api · 479f79900 | `D:\fleetcord` | 正确 | 任务书点名 `.wt-4050`，实际同名分支落在 `.wt-m1`；新规下 brief/cwd 必须统一 |
+| T367 | local-review 诊断 | `D:\local-review`（IMPROVEMENTS.md / evidence-t367） | `D:\fleetcord` | 正确 | 任务书没有【工作区】，属旧任务书兼容场景，新任务书应补 |
+
+「应换 worktree 却只在上位目录动手」与「worker 自建目录当工作区」两类，今天均未出现；临时/证据子目录都落在指定工作区之内。上表 HEAD 可在对应目录用 `git -C <dir> log -1 --format='%h %s'` 复核。
 
 ### 2.1 任务书模板（worker 看不到主对话上下文）
 
+**原则：用「仓库 + 分支 + 改动范围」定义工作单元；worktree 只回答"在哪改"。**
+
 ```text
+【仓库】fofa/core/backend/backend          # 不涉及仓库写「无」
+【分支】feature/4050-m1-delete-api         # 已有；基于 dev；对应 MR !1275
+                                          # 新建分支写「基于 <base>」
+【本机路径】D:\backend\.wt-m1              # 该分支的 worktree，就在这里改
 【任务】<一句话目标>
-【工作区】<绝对目录；只允许在此工作>
 【背景】<≤200 字必要上下文>
-【验收标准】
-1) <可观察、可执行>
-2) ...
-【进度心跳】每完成一个主要步骤（改完一处、跑完一条命令）立刻 `python D:\dsh-fleet\tools\fleetd.py beat --task <卡id> --note "<一句话>"`；至少每 5 分钟一次，不要等回合结束才报。
-【插话】紧急改方向用 `python D:\dsh-fleet\tools\fleetd.py interject <alias|session> "<一句话指令>"`；普通补充/排到下一轮用 `fleetd send --queue`（`fleetd send` 默认 steer 到当前 turn）。
-【约束】不改无关文件；不越权审批；不 push；禁止交互式提问（见 §2.3）；完成后按下面格式汇报
+【改动范围】只改：
+  - internal/service/message.go（缓存代次）
+【不做】<正面边界：例 不改路由注册、不改前端、不加配置项>
+【验收】
+  1) go build ./... 退出码 0
+  2) go test ./internal/service/... 通过
+  3) git -C <本机路径> branch --show-current 必须等于【分支】
+【进度心跳】每完成一个主要步骤立刻 `fleetd beat --task <卡id> --note "<一句话>"`；至少每 5 分钟一次
+【插话】紧急改方向用 `fleetd interject`；普通补充用 `fleetd send --queue`
+【约束】禁止调用 ask_user_question（会卡死会话）；禁止自建目录当工作区，临时目录须在此写明用途/路径并在交付时清理；仓库改动只允许在【本机路径】/【工作区】内，跨目录写入须任务书显式授权；不改【改动范围】外的文件；不 push；不合并
 【交付摘要】
 - 结论：通过/未通过/卡住
-- 改动文件：path (+增 −减)
+- 分支自证：`git -C <本机路径> branch --show-current` 的原始输出
+- 改动文件：path (+增 −减) + `git status --porcelain` 原始输出
 - 验证：命令 + 退出码 + 关键输出尾部 ≤5 行
 - 引用：<标题> · <仓库相对路径> · <raw URL>（至少一条；没引用写原因）
 - 未解决/风险：
 - 证据路径：
 ```
+
+**不碰仓库的任务**：`【仓库】无`、`【本机路径】D:\fleetcord`、`【产物】state/xxx.md（只写这个文件）`。**没有第三种含糊状态。**
+
+**三条原则**
+
+1. **用分支定义工作单元**，worktree 只回答"在哪改"；换台机器路径会变，分支不会。
+2. **边界用正面清单**：写「只改这几个文件/包」，不要用笼统的否定句兜底；但跨仓库的只读关系必须写明「其余仓库只读」（见 §2.0）。
+3. **验收必须含「分支自证」**：交付贴 `branch --show-current`；分支不对立刻暴露，比任何目录禁令有效。
 
 ## 2.2 查百科（派单前必查，T186）
 
@@ -121,6 +190,7 @@ python D:\dsh-fleet\tools\fleetd.py report --task T91 --status running --dry-run
 | 卡状态 | 触发条件 | 动作 | 参数 / 环境变量 |
 |---|---|---|---|
 | `passed` | `updatedAt` 超过归档窗口 | gc/watch 写 `archivedAt`（生命周期视图折叠；卡片与证据都保留，`archive --restore` 可回；人工归档走 §4.1.1 闸门） | `--archive-hours`（默认 24h，`FLEET_ARCHIVE_HOURS`） |
+| `running` / `queued` / `dispatched` | 绑定的 worker 会话 >10 分钟无新事件，且最后事件不是 `turn/end` | 卡片写 `stalledAt`（停摆起点=最后事件时间）+ `stalledReason`，`status` 枚举不变；`ls`/`digest`/`next` 显示 `⚠stalled(12m)`；同一停摆只通知 lead 一次；会话有新事件后下一次 sweep/patrol 自动清除 | `--stalled-minutes`（默认 10，`FLEET_STALLED_MINUTES`） |
 | 任意非归档卡 | 缺 `owner` 或 `next_action` | 侧栏显示「待补充下一步」 | — |
 | 任意卡 | 新的 `fleetd report` | 清掉旧的 `stale`/`staleSince`/`staleReason`（若有） | — |
 
@@ -139,9 +209,14 @@ python D:\dsh-fleet\tools\fleetd.py gc --apply               # 退出码 0=全�
 # 3) 沉默兜底：worker 回合已结束但没写卡 → 连续 2 次命中就自动催办
 python D:\dsh-fleet\tools\fleetd.py sweep                    # 默认阈值 3 分钟（--minutes N，FLEET_SWEEP_MINUTES）
 python D:\dsh-fleet\tools\fleetd.py patrol --dry-run --json  # patrol/watch 里跑同一套判定，只打印不发消息
+# 4) 停摆兜底：worker 还在回合里、但会话 >10 分钟没新事件 → 卡片标 ⚠stalled 并只通知 lead 一次
+python D:\dsh-fleet\tools\fleetd.py sweep --apply            # 默认阈值 10 分钟（--stalled-minutes N，FLEET_STALLED_MINUTES）
 ```
 
 - 沉默兜底：`sweep`/`patrol`（watch 循环每 30s 也跑 patrol）连续 **2 次**（`--strikes N`，`FLEET_SWEEP_STRIKES`）看到同一 worker 仍是 `turn/end` 未上报，就给它 `fleetd send <alias>` 一条强制模板（「请立刻执行 `fleetd report` 写卡并一句话报 lead」），同时给 lead 发「`<alias>` 未上报」；同一个回合结束只催一次（`silence.json` 按 turn-end 记账），worker 有新事件即重新计数。单轮最多催 5 个。
+- 停摆兜底（T369）：卡片是 `running`/`queued`/`dispatched`、`workerSessionId` 非空、会话最后一条事件距今 **> 10 分钟**（`--stalled-minutes`，`FLEET_STALLED_MINUTES`），且最后事件**不是** `turn/end`（回合结束仍归沉默兜底管，同一次事故不重复告警）→ 判为 stalled。只在卡上写 `stalledAt`/`stalledReason`，**不改 `status` 枚举**；`ls`（状态列）、`digest`（「停摆」段）、`next`（置顶「换人/催」）都显示 `⚠stalled(12m)`。长任务只要持续有 `tool/call` 等事件就不算停摆。
+- 停摆通知只发一次：键是 `taskId + round + 最后事件毫秒`（卡上 `stalledNotifyKey`）。重复 `sweep`/`patrol` 只确认标记，不再发消息。`patrol` 对同一次停摆已经发过 `fleet-block`（`BLOCK:` 键与停摆键同源）时不再补发 stalled 消息，避免 lead 收到两条；`sweep --apply` 没有 block 路径，会自己发一条 `fleet-stalled`。
+- 恢复信号：worker 会话出现**任何**新事件后，下一次 `patrol`/`sweep --apply` 清除 `stalledAt`/`stalledReason`（`stalledNotifyKey` 保留用于防重复），不再告警；停摆卡片被改成 `verifying`/终态或归档时同样清除。
 - watch 循环每 5 分钟自动跑一次 `gc --apply`（`--gc-interval`，`--no-gc` 可关），超过窗口的 `passed` 卡会被自动折叠（生命周期视图层）；人工「这张完成了、归档」仍走 §4.1.1 的确认闸门。
 - 卡片写入侧：`report` 支持 `--owner ALIAS`、`--next-action "一句话"`、`--object mr=<project>!<iid>`（`branch=`/`head=`/`worker=` 同理，可重复）。缺 `owner`/`next_action` 只警告；`--strict` 直接拒写（退出 1，state 不动）。
 

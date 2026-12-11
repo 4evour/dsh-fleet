@@ -34,17 +34,41 @@ ARCHIVE_HOURS_DEFAULT = 24.0
 SWEEP_MINUTES_DEFAULT = 3.0
 SWEEP_STRIKES_DEFAULT = 2
 MAX_SILENCE_NUDGES = 5
+# A card write that lands within this window of a turn/end still counts as
+# "after the turn ended". The reporter (`report`/beat) and the worker log can be
+# a few seconds apart; 60 s is the documented tolerance for that clock skew.
+SILENCE_CLOCK_SKEW_SECONDS = 60
+# Card fields that prove a successful write. `updatedAt`/`reportedAt` are the
+# primary proof; `lastBeatAt`/`noteAt`/`ownerAt`/`nextActionAt` cover the other
+# fleetd writers (explicit beat, report contract) that deliberately do not bump
+# `updatedAt`. A beat is an explicit one-line progress report from the lead, so
+# it must suppress the "worker did not report" alert exactly like `report` does.
+SILENCE_CARD_UPDATE_FIELDS = ("updatedAt", "reportedAt", "noteAt", "lastBeatAt",
+                              "ownerAt", "nextActionAt")
 
 GC_LOG_FILE = "gc-log.jsonl"
 SILENCE_FILE = "silence.json"
 SILENCE_NOTIFY_FILE = "silence-notify.jsonl"
 SILENCE_LEDGER_TTL_SECONDS = 7 * 24 * 3600
 
+# T369 — stalled worker. A card that is still in flight but whose bound session
+# produced no event for this long is marked `stalledAt`/`stalledReason` on the
+# card and the lead is told once per (taskId, round, last-activity epoch).
+# `turn/end` is deliberately NOT a stall: the silent-worker net already owns
+# "turn ended but did not report", and one incident must not alert twice.
+STALLED_MINUTES_DEFAULT = 10.0
+STALLED_STATUSES = frozenset({"running", "queued", "dispatched"})
+# Two new observability fields, plus the once-only notification marker. `status`
+# is never rewritten, so every existing status consumer keeps working.
+STALLED_FIELD = "stalledAt"
+STALLED_REASON_FIELD = "stalledReason"
+STALLED_NOTIFY_FIELD = "stalledNotifyKey"
+
 # Workspace buckets, in the order the operator listed them.
 WORKSPACE_BUCKETS = (
-    ("backend", "后端服务", ("backend",)),
-    ("frontend", "前端应用", ("frontend",)),
-    ("fleet", "Fleet 自身", ("fleetcord",)),
+    ("backend", "后端 backend", ("backend",)),
+    ("frontend", "前端 fofa-frontend-v5", ("frontend", "fofa-frontend")),
+    ("fleet", "Fleet 自身", ("dsh-fleet",)),
     ("other", "其它", ()),
 )
 DONE_TODAY_LABEL = "今日完成"
@@ -59,7 +83,7 @@ NEEDS_YOU = {
     "failed": "需要你 · 看失败",
 }
 NOT_NEEDED = "不用"
-CWD_RE = re.compile(r'Current working directory[：:]\s*"([^"]+)"')
+CWD_RE = re.compile(r'Current working directory:\s*"([^"]+)"')
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +138,41 @@ def _updated_ms(task):
         if stamp is not None:
             return stamp
     return None
+
+
+def latest_card_update(task, authority_entry=None):
+    """Newest successful write of one card as `{ms, field, raw}`, or None.
+
+    The silent-worker net must treat a lead's `report --owner lead` (and a
+    `beat --task ... --note ...`) as "the worker reported", even though those
+    writers do not touch every time field. Take the newest of the card fields
+    that prove a write plus the report-authority ledger's anchors, so a card
+    re-anchored by sweep/restore cannot hide a newer report and vice versa.
+    """
+    best = None
+    for field in SILENCE_CARD_UPDATE_FIELDS:
+        stamp = _iso_ms(task.get(field))
+        raw = task.get(field)
+        if stamp is not None and (best is None or stamp > best[0]):
+            best = (stamp, field, raw)
+    if isinstance(authority_entry, dict):
+        for field in ("reportedAt", "updatedAt", "noteAt", "at"):
+            stamp = _iso_ms(authority_entry.get(field))
+            raw = authority_entry.get(field)
+            if stamp is not None and (best is None or stamp > best[0]):
+                best = (stamp, "authority." + field, raw)
+    if best is None:
+        return None
+    return {"ms": best[0], "field": best[1], "raw": best[2]}
+
+
+def _display_time(value):
+    """One human-readable local time; the host writes `Z`, the log writes `+08`."""
+    stamp = _iso_ms(value)
+    if stamp is None:
+        return value
+    return datetime.datetime.fromtimestamp(stamp / 1000.0).astimezone().isoformat(
+        timespec="seconds")
 
 
 def _age_minutes(task, now_ms):
@@ -655,11 +714,24 @@ def silence_key(fd, entry):
                           fd.session_key(entry.get("workerSessionId") or ""))
 
 
-def detect_silent_workers(fd, tasks, candidates, minutes=None, now=None, task_filter=None):
-    """Candidates from `scan_worker_sessions` that are still unreported past `minutes`."""
+def detect_silent_workers(fd, tasks, candidates, minutes=None, now=None, task_filter=None,
+                          authority=None, reported=None):
+    """Candidates from `scan_worker_sessions` still unreported past `minutes`.
+
+    "Unreported" is judged against the CARD, not only the worker log: if the card
+    was successfully written after the worker's turn ended (any author: the
+    worker, the lead with `report --owner lead`, a `beat --note`, the parser),
+    the round is reported and no stale-silence alert may fire. A 60 s tolerance
+    absorbs the writer/log clock difference. `reported` (optional list) receives
+    one evidence entry per suppressed candidate so `sweep`/`patrol` can print
+    why the alert was withheld instead of silently dropping it.
+    """
     minutes = sweep_minutes(minutes)
     now = now or datetime.datetime.now().astimezone()
     now_ms = int(now.timestamp() * 1000)
+    if authority is None:
+        authority = fd.load_report_authority()
+    skew_ms = SILENCE_CLOCK_SKEW_SECONDS * 1000
     by_id = {}
     for task in tasks:
         if isinstance(task, dict):
@@ -674,15 +746,49 @@ def detect_silent_workers(fd, tasks, candidates, minutes=None, now=None, task_fi
             continue
         if task_filter and task_id not in task_filter:
             continue
-        stamp = _iso_ms(candidate.get("lastActivityAt"))
+        stamp = _iso_ms(candidate.get("turnEndAt"))
+        if stamp is None:
+            stamp = _iso_ms(candidate.get("lastActivityAt"))
         if stamp is None:
             stamp = _iso_ms(candidate.get("lastActivityMs"))
         if stamp is None:
             continue
+        turn_end_at = candidate.get("turnEndAt") or candidate.get("lastActivityAt")
         age = (now_ms - stamp) / 60000.0
         if age < minutes:
             continue
         worker = candidate.get("workerSessionId") or ""
+        card_update = latest_card_update(task, authority.get(task_id))
+        # Baseline: the first turn/end of the card's current round. A card
+        # written after it proves the round was reported, so later turn ends in
+        # the SAME round must not re-alert ("一旦…不再告警"). Legacy cards
+        # without `roundStartedAt` fall back to the newest turn/end (strict).
+        reported_since_ms = candidate.get("roundFirstTurnEndMs")
+        if reported_since_ms is None:
+            reported_since_ms = stamp
+        reported_since_at = candidate.get("roundFirstTurnEndAt") or turn_end_at
+        if card_update is not None and card_update["ms"] + skew_ms >= reported_since_ms:
+            if reported is not None:
+                reported.append({
+                    "taskId": task_id,
+                    "title": candidate.get("title") or task.get("title") or "",
+                    "status": candidate.get("status"),
+                    "round": candidate.get("round") or 0,
+                    "workerSessionId": worker,
+                    "alias": alias_for_session(fd, worker),
+                    "turnEndedAt": _display_time(turn_end_at),
+                    "turnEndedMs": stamp,
+                    "roundFirstTurnEndAt": _display_time(reported_since_at),
+                    "roundFirstTurnEndMs": reported_since_ms,
+                    "cardUpdatedAt": _display_time(card_update["raw"]),
+                    "cardUpdatedAtRaw": card_update["raw"],
+                    "cardUpdatedAtMs": card_update["ms"],
+                    "cardUpdatedField": card_update["field"],
+                    "ageMinutes": round(age, 1),
+                    "skewSeconds": SILENCE_CLOCK_SKEW_SECONDS,
+                    "reason": "card-updated-after-turn-end",
+                })
+            continue
         items.append({
             "taskId": task_id,
             "title": candidate.get("title") or task.get("title") or "",
@@ -692,6 +798,15 @@ def detect_silent_workers(fd, tasks, candidates, minutes=None, now=None, task_fi
             "alias": alias_for_session(fd, worker),
             "owner": task.get("owner") or "",
             "lastActivityAt": candidate.get("lastActivityAt"),
+            "turnEndedAt": _display_time(turn_end_at),
+            "turnEndedMs": stamp,
+            "roundFirstTurnEndAt": _display_time(reported_since_at),
+            "roundFirstTurnEndMs": reported_since_ms,
+            "cardUpdatedAt": _display_time(card_update["raw"]) if card_update else None,
+            "cardUpdatedAtRaw": card_update["raw"] if card_update else None,
+            "cardUpdatedAtMs": card_update["ms"] if card_update else None,
+            "cardUpdatedField": card_update["field"] if card_update else None,
+            "clockSkewSeconds": SILENCE_CLOCK_SKEW_SECONDS,
             "ageMinutes": round(age, 1),
             "sessionPath": candidate.get("sessionPath"),
         })
@@ -700,20 +815,29 @@ def detect_silent_workers(fd, tasks, candidates, minutes=None, now=None, task_fi
 
 
 def silence_worker_text(item):
-    return ("【Fleet 强制催办】%s 第%s轮：你的回合已结束约 %.0f 分钟但未上报卡片（连续 %d 次 sweep 命中）。"
+    return ("【Fleet 强制催办】%s 第%s轮：你的回合已结束约 %.0f 分钟但未上报卡片（连续 %d 次 sweep 命中；"
+            "判定依据：卡片最后更新=%s（%s），本轮首次回合结束=%s，卡片未在本轮首次回合结束后更新，容差 %ss）。"
             "请立刻执行 `python tools/fleetd.py report --task %s --status <状态> --acceptance N/M "
             "--owner <alias> --next-action \"<一句话>\"` 写卡，并一句话报 lead"
             "（`python tools/fleetd.py send lead \"<一句话>\"`）。"
             % (item.get("taskId"), item.get("round") or 0, float(item.get("ageMinutes") or 0),
-               int(item.get("strikes") or 0), item.get("taskId")))
+               int(item.get("strikes") or 0), item.get("cardUpdatedAt") or "无",
+               item.get("cardUpdatedField") or "-",
+               item.get("roundFirstTurnEndAt") or item.get("turnEndedAt") or "-",
+               int(item.get("clockSkewSeconds") or SILENCE_CLOCK_SKEW_SECONDS),
+               item.get("taskId")))
 
 
 def silence_lead_text(item):
     who = item.get("alias") or (item.get("workerSessionId") or "")[:18] or "?"
     return ("【Fleet 告警】%s 未上报（%s 第%s轮，回合结束约 %.0f 分钟，连续 %d 次 sweep 命中；"
+            "判定依据：卡片最后更新=%s（%s），本轮首次回合结束=%s，卡片未在本轮首次回合结束后更新，容差 %ss；"
             "已自动催 worker 写卡）。"
             % (who, item.get("taskId"), item.get("round") or 0,
-               float(item.get("ageMinutes") or 0), int(item.get("strikes") or 0)))
+               float(item.get("ageMinutes") or 0), int(item.get("strikes") or 0),
+               item.get("cardUpdatedAt") or "无", item.get("cardUpdatedField") or "-",
+               item.get("roundFirstTurnEndAt") or item.get("turnEndedAt") or "-",
+               int(item.get("clockSkewSeconds") or SILENCE_CLOCK_SKEW_SECONDS)))
 
 
 def _nudge_message_id(item):
@@ -722,20 +846,58 @@ def _nudge_message_id(item):
                                         int(item.get("round") or 0), stamp)
 
 
+def _remove_silence_task_observations(observations, task_id):
+    """Drop every strike entry for one task (all rounds/workers); returns keys."""
+    task_key = str(task_id or "").upper()
+    removed = []
+    for key in list(observations):
+        entry = observations.get(key)
+        if isinstance(entry, dict) and str(entry.get("taskId", "")).upper() == task_key:
+            observations.pop(key, None)
+            removed.append(key)
+    return removed
+
+
+def clear_silence_strikes(fd, task_id, reason=None):
+    """Clear the silent-worker strikes for one card (explicit `report` success).
+
+    A report is the proof the net was waiting for: keeping an old count would
+    make the next genuinely silent turn start at sighting 2 and nudge at once.
+    The write is atomic (`write_silence_ledger`); a concurrent sweep can only
+    re-add a count for a still-silent epoch, which the next pass re-clears once
+    the card carries the report. Returns the removed ledger keys.
+    """
+    task_key = str(task_id or "").upper()
+    if task_key == "":
+        return []
+    ledger = read_silence_ledger(fd)
+    observations = ledger["observations"]
+    removed = _remove_silence_task_observations(observations, task_key)
+    if removed:
+        write_silence_ledger(fd, ledger)
+    return [{"taskId": task_key, "key": key, "reason": reason or "explicit report"}
+            for key in removed]
+
+
 def record_and_escalate_silence(fd, items, notify=True, strikes=None, now=None,
-                                commander=None, warnings=None, record=True):
+                                commander=None, warnings=None, record=True,
+                                reported=None):
     """Count one observation per silent item; nudge on the Nth consecutive one.
 
     `record=False` is the `patrol --dry-run` path: report the same items but do
     not read or write silence.json, so a dry run cannot consume a strike.
+    `reported` is the evidence list `detect_silent_workers` filled for cards
+    written after the turn ended: those strikes are cleared here (unless this is
+    a dry run) so a later true silence starts again at sighting 1.
     """
     strikes = sweep_strikes(strikes)
     now = now or datetime.datetime.now().astimezone()
     now_iso = now.isoformat(timespec="seconds")
     warnings = warnings if warnings is not None else []
+    reported = reported if reported is not None else []
     ledger = read_silence_ledger(fd) if record else {"observations": {}}
     observations = ledger["observations"]
-    observed, waiting, nudged, skipped = [], [], [], []
+    observed, waiting, nudged, skipped, cleared = [], [], [], [], []
     for item in items:
         key = silence_key(fd, item)
         entry = observations.get(key) if isinstance(observations.get(key), dict) else {}
@@ -825,11 +987,18 @@ def record_and_escalate_silence(fd, items, notify=True, strikes=None, now=None,
             pass
         nudged.append(dict(observed[-1], messageId=message_id, leadMessageId=lead_id))
     if record:
+        for evidence in reported:
+            for removed_key in _remove_silence_task_observations(
+                    observations, evidence.get("taskId")):
+                cleared.append({"taskId": evidence.get("taskId"), "key": removed_key,
+                                "reason": "card-updated-after-turn-end",
+                                "cardUpdatedAt": evidence.get("cardUpdatedAt")})
         _prune_silence(observations, now)
         write_silence_ledger(fd, ledger)
     return {"strikes": strikes, "minutes": sweep_minutes(None),
             "observed": observed, "waiting": waiting, "nudged": nudged,
-            "skipped": skipped, "warnings": warnings, "dryRun": not record}
+            "skipped": skipped, "warnings": warnings, "dryRun": not record,
+            "reported": reported, "cleared": cleared}
 
 
 def _prune_silence(observations, now):
@@ -850,10 +1019,12 @@ def patrol_silence(fd, state, notify=True, now=None, minutes=None, warnings=None
     tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
     commander = state.get("commanderSessionId")
     candidates, _skipped, _stats = fd.scan_worker_sessions(tasks, commander=commander)
-    items = detect_silent_workers(fd, tasks, candidates, minutes=minutes, now=now)
+    reported = []
+    items = detect_silent_workers(fd, tasks, candidates, minutes=minutes, now=now,
+                                  reported=reported)
     result = record_and_escalate_silence(fd, items, notify=notify, now=now,
                                          commander=commander, warnings=warnings,
-                                         record=record)
+                                         record=record, reported=reported)
     result["silent"] = items
     return result
 
@@ -864,22 +1035,165 @@ def print_silence(result, prefix="  "):
         return
     silent = result.get("silent") or []
     nudged = result.get("nudged") or []
-    if not silent and not nudged:
+    reported = result.get("reported") or []
+    if not silent and not nudged and not reported:
         return
-    print("silent: %d worker(s) ended a turn >%gm ago without reporting (need %d consecutive sightings)"
-          % (len(silent), sweep_minutes(None), int(result.get("strikes") or SWEEP_STRIKES_DEFAULT)))
+    if silent or nudged:
+        print("silent: %d worker(s) ended a turn >%gm ago without reporting (need %d consecutive sightings)"
+              % (len(silent), sweep_minutes(None), int(result.get("strikes") or SWEEP_STRIKES_DEFAULT)))
     by_id = {item["taskId"]: item for item in silent}
     for entry in result.get("waiting") or []:
         item = by_id.get(entry["taskId"], {})
-        print("%s%s 回合结束 %.0fm 未上报  sighting %d/%d（等待下一次确认）"
+        print("%s%s 回合结束 %.0fm 未上报  sighting %d/%d（等待下一次确认；卡片最后更新=%s，本轮首次回合结束=%s）"
               % (prefix, entry["taskId"], float(item.get("ageMinutes") or 0),
-                 int(entry.get("count") or 0), int(entry.get("needed") or 0)))
+                 int(entry.get("count") or 0), int(entry.get("needed") or 0),
+                 item.get("cardUpdatedAt") or "无",
+                 item.get("roundFirstTurnEndAt") or item.get("turnEndedAt") or "-"))
     for entry in result.get("nudged") or []:
         item = by_id.get(entry["taskId"], {})
-        print("%s%s 已自动催办：worker=%s lead 已告知（第 %d 次命中，%.0fm 未上报）"
+        print("%s%s 已自动催办：worker=%s lead 已告知（第 %d 次命中，%.0fm 未上报；卡片最后更新=%s，本轮首次回合结束=%s）"
               % (prefix, entry["taskId"], item.get("alias") or item.get("workerSessionId", "")[:18] or "?",
-                 int(entry.get("count") or 0), float(item.get("ageMinutes") or 0)))
+                 int(entry.get("count") or 0), float(item.get("ageMinutes") or 0),
+                 item.get("cardUpdatedAt") or "无",
+                 item.get("roundFirstTurnEndAt") or item.get("turnEndedAt") or "-"))
+    for entry in reported:
+        print("%s%s 已视为上报（不告警）：卡片最后更新=%s（%s）≥ 本轮首次回合结束=%s（含 %ss 容差）"
+              % (prefix, entry.get("taskId"), entry.get("cardUpdatedAt") or "-",
+                 entry.get("cardUpdatedField") or "-",
+                 entry.get("roundFirstTurnEndAt") or entry.get("turnEndedAt") or "-",
+                 int(entry.get("skewSeconds") or SILENCE_CLOCK_SKEW_SECONDS)))
     for entry in result.get("skipped") or []:
         print("%s%s 未催办：%s" % (prefix, entry["taskId"], entry.get("reason") or ""))
     for warning in result.get("warnings") or []:
         print("%swarn: %s" % (prefix, warning))
+
+
+# ---------------------------------------------------------------------------
+# Stalled worker (T369): silent mid-turn, marked on the card, told once
+# ---------------------------------------------------------------------------
+
+def stalled_minutes(explicit=None):
+    return _env_number("FLEET_STALLED_MINUTES", STALLED_MINUTES_DEFAULT) if explicit is None \
+        else max(0.0, float(explicit))
+
+
+def stalled_epoch_key(task_id, round_number, last_activity_ms):
+    """One key per task + round + last-event epoch (the `notify once` contract)."""
+    return "STALL:%s:%d:%s" % (str(task_id).upper(), int(round_number or 0),
+                               int(last_activity_ms or 0))
+
+
+def stalled_reason(item, minutes=None):
+    """Stable text for one epoch.
+
+    Deliberately no live age: the writer stores it once per epoch, so a repeated
+    patrol does not rewrite every stalled card just because a minute passed. The
+    age is rendered from `stalledAt` by the views instead.
+    """
+    return ("worker 会话自 %s 起无新事件（最后事件=%s，停摆阈值 %g 分钟）"
+            % (item.get("lastActivityAt") or "?", item.get("lastEvent") or "unknown",
+               stalled_minutes(minutes)))
+
+
+def stalled_lead_text(item, minutes=None):
+    who = item.get("alias") or (item.get("workerSessionId") or "")[:18] or "?"
+    return ("【Fleet 停摆】%s（%s 第%s轮）worker 会话已 %.0f 分钟无新事件"
+            "（最后事件=%s @ %s，阈值 %g 分钟）。卡片已标 ⚠stalled，请换人/催办；"
+            "worker 有新事件后标记自动清除（fleetd ls / next 可看）。"
+            % (str(item.get("taskId", "")).upper(), who, item.get("round") or 0,
+               float(item.get("ageMinutes") or 0), item.get("lastEvent") or "unknown",
+               item.get("lastActivityAt") or "?", stalled_minutes(minutes)))
+
+
+def detect_stalled_workers(fd, tasks, minutes=None, now=None, task_filter=None,
+                           index=None, read_summary=None):
+    """Cards still in flight whose worker session has been silent past `minutes`.
+
+    Returns `(items, skipped)`. One item carries the session's last event time as
+    `lastActivityAt`; the writer stores that as `stalledAt`, so every view can
+    render `⚠stalled(<age>)` without reading the log again.
+
+    A stall requires ALL of:
+      * `status in {running, queued, dispatched}` and not archived;
+      * a real `workerSessionId` with a readable session log;
+      * newest session event older than the threshold;
+      * newest event is NOT `turn/end` (and the newest turn boundary is not an
+        end): the silent-worker net owns that case, one incident = one alert.
+    Long-running work is not a false positive as long as its session keeps
+    emitting events (a fresh `tool/call` keeps the age under the threshold).
+    """
+    minutes = stalled_minutes(minutes)
+    now = now or datetime.datetime.now().astimezone()
+    now_ms = int(now.timestamp() * 1000)
+    if index is None:
+        index = fd.session_file_index()
+    index = index if isinstance(index, dict) else {}
+    if read_summary is None:
+        read_summary = fd.session_summary
+    items, skipped = [], []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("id", "")).upper()
+        if task_filter and task_id not in task_filter:
+            continue
+        status = str(task.get("status") or "")
+        if status not in STALLED_STATUSES:
+            continue
+        if isinstance(task.get("archivedAt"), str) and task["archivedAt"] != "":
+            continue
+        worker = task.get("workerSessionId")
+        worker = worker.strip() if isinstance(worker, str) else ""
+        if worker == "":
+            continue
+        path = index.get(fd.session_key(worker))
+        if path is None:
+            skipped.append({"taskId": task_id, "workerSessionId": worker,
+                            "reason": "session log not found under %s" % fd.SESSIONS})
+            continue
+        summary = read_summary(path)
+        if not isinstance(summary, dict):
+            skipped.append({"taskId": task_id, "workerSessionId": worker, "path": path,
+                            "reason": "session log unreadable"})
+            continue
+        last_ms = summary.get("lastTimeMs")
+        if not isinstance(last_ms, (int, float)) or isinstance(last_ms, bool):
+            skipped.append({"taskId": task_id, "workerSessionId": worker, "path": path,
+                            "reason": "no readable last-event time"})
+            continue
+        last_ms = int(last_ms)
+        last_type = str(summary.get("lastType") or "")
+        if last_type == "turn/end" or summary.get("turn") == "ended":
+            skipped.append({"taskId": task_id, "workerSessionId": worker, "path": path,
+                            "reason": "turn/end: the silent-worker net owns this case"})
+            continue
+        age = (now_ms - last_ms) / 60000.0
+        if age < minutes:
+            continue
+        try:
+            round_number = int(task.get("round") or 0)
+        except (TypeError, ValueError):
+            round_number = 0
+        last_at = fd.iso_from_ms(last_ms)
+        items.append({
+            "taskId": task_id,
+            "title": task.get("title") or "",
+            "status": status,
+            "round": round_number,
+            "workerSessionId": worker,
+            "alias": alias_for_session(fd, worker),
+            "owner": task.get("owner") or "",
+            "lastEvent": last_type or "unknown",
+            "lastActivityMs": last_ms,
+            "lastActivityAt": last_at,
+            # The writer copies this onto the card as `stalledAt`: it is the
+            # stall anchor (last event), so `⚠stalled(12m)` is the silence age.
+            "stalledAt": last_at,
+            "ageMinutes": round(age, 1),
+            "sessionPath": path,
+            "key": stalled_epoch_key(task_id, round_number, last_ms),
+            "reason": "no-activity",
+        })
+    items.sort(key=lambda item: (-item["ageMinutes"], item["taskId"]))
+    return items, skipped
+

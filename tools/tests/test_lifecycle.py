@@ -58,7 +58,7 @@ class LifecycleBase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = pathlib.Path(self._tmp.name)
-        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.HOME = str(self.root / "dsh-fleet")
         fleetd.SESSIONS = str(self.root / "sessions")
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
         fleetd.SPAWN_PENDING = str(self.root / "spawn-pending.jsonl")
@@ -372,6 +372,425 @@ class SilenceTests(LifecycleBase):
             second = fleetd.patrol_once(notify=True)
         self.assertEqual(len(second["silence"]["nudged"]), 1)
         self.assertEqual(len(self.relay_queue()), 2)
+
+
+class SilentWorkerCardUpdateTests(LifecycleBase):
+    """T365: a card written after the worker's turn ended counts as reported."""
+
+    def silence_observations(self):
+        path = pathlib.Path(fleetd.HOME) / lifecycle.SILENCE_FILE
+        if not path.exists():
+            return {}
+        return json.loads(path.read_text(encoding="utf-8")).get("observations", {})
+
+    def seed_unreported_card(self, task_id="T20"):
+        """30m-old card + a turn that ended 30m ago: would alert without a report."""
+        self.write_state([card(task_id, status="running",
+                               updatedAt=iso_minutes_ago(30))])
+        self.write_session("session-w1", [self.turn_end(minutes_ago=30)],
+                           age_minutes=30)
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+
+    def test_1_lead_report_after_turn_end_is_not_silent(self):
+        self.seed_unreported_card("T20")
+        # Build a real 2-strike history first, so this also proves the clear.
+        self.sweep(nudge=False)
+        _code, payload, _err = self.sweep(nudge=False)
+        self.assertEqual([item["taskId"] for item in payload["silence"]["silent"]],
+                         ["T20"])
+        self.assertIn("T20", " ".join(self.silence_observations()))
+
+        code = self.report(task="T20", status="running", reporter="session-commander",
+                           owner="lead", acceptance="5/6", note="lead 代写卡",
+                           next_action="等 lead 验收")
+        self.assertEqual(code, 0)
+        self.assertNotIn("T20", " ".join(self.silence_observations()),
+                         "report must clear the stale strikes immediately")
+        authority = fleetd.load_report_authority()
+        self.assertIn("T20", authority)
+        self.assertIn("reportedAt", authority["T20"])
+
+        _code, payload, _err = self.sweep()
+        self.assertEqual(payload["silence"]["silent"], [],
+                         "a lead-written card after turn/end is reported")
+        self.assertEqual([item["taskId"] for item in payload["silence"]["reported"]],
+                         ["T20"])
+        self.assertEqual(payload["silence"]["nudged"], [])
+        self.assertEqual(
+            [entry for entry in self.relay_queue() if entry.get("source") == "fleet-silence"],
+            [], "no silent-worker nudge/alert may be queued")
+
+    def test_2_worker_own_report_after_turn_end_is_not_silent(self):
+        self.seed_unreported_card("T21")
+        code = self.report(task="T21", status="running", reporter="session-w1",
+                           owner="w1", acceptance="5/6",
+                           note="worker 自己写卡", next_action="等 lead 验收")
+        self.assertEqual(code, 0)
+        _code, payload, _err = self.sweep()
+        self.assertEqual(payload["silence"]["silent"], [])
+        self.assertEqual([item["taskId"] for item in payload["silence"]["reported"]],
+                         ["T21"])
+        self.assertEqual(
+            [entry for entry in self.relay_queue() if entry.get("source") == "fleet-silence"],
+            [], "the worker's own card must not be nudged as silent")
+
+    def test_3_no_card_update_after_turn_end_still_alerts(self):
+        self.seed_unreported_card("T23")
+        self.sweep()
+        _code, payload, _err = self.sweep()
+        self.assertEqual([item["taskId"] for item in payload["silence"]["silent"]],
+                         ["T23"], "a genuinely silent turn must still alert")
+        self.assertEqual(len(payload["silence"]["nudged"]), 1)
+        self.assertEqual(payload["silence"]["reported"], [])
+        queued = {entry["sessionId"]: entry for entry in self.relay_queue()}
+        lead_text = queued["session-commander"]["text"]
+        self.assertIn("判定依据", lead_text)
+        self.assertIn("卡片最后更新", lead_text)
+        self.assertIn("本轮首次回合结束", lead_text)
+        self.assertIn("未在本轮首次回合结束后更新", lead_text)
+        self.assertIn("容差 60s", lead_text)
+        self.assertIn("判定依据", queued["session-w1"]["text"])
+
+    def test_4_force_report_after_turn_end_is_not_silent(self):
+        self.write_state([card("T22", status="passed", updatedAt=iso_minutes_ago(30))])
+        self.write_session("session-w1", [self.turn_end(minutes_ago=30)],
+                           age_minutes=30)
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+        code = self.report(task="T22", status="running", reporter="session-commander",
+                           owner="lead", force=True, acceptance="5/6",
+                           note="--force 代写卡", next_action="等 lead 验收")
+        self.assertEqual(code, 0, "force is required to revive a terminal card")
+        authority = fleetd.load_report_authority()
+        self.assertIn("T22", authority)
+        self.assertEqual(authority["T22"]["reportedAt"],
+                         self.read_state()["tasks"][0]["updatedAt"],
+                         "force must still re-anchor report authority")
+        _code, payload, _err = self.sweep()
+        self.assertEqual(payload["silence"]["silent"], [])
+        self.assertEqual([item["taskId"] for item in payload["silence"]["reported"]],
+                         ["T22"])
+        self.assertEqual(payload["silence"]["nudged"], [])
+
+    def test_5_report_once_in_the_round_covers_later_turn_ends(self):
+        # A worker that keeps ending turns after the lead already reported the
+        # round must not be re-alerted for every later turn/end in that round.
+        now = time.time()
+
+        def iso_at(minutes_ago):
+            return datetime.datetime.fromtimestamp(
+                now - minutes_ago * 60).astimezone().isoformat(timespec="seconds")
+
+        first_end = int((now - 40 * 60) * 1000)
+        later_end = int((now - 10 * 60) * 1000)
+        self.write_state([card(
+            "T24", status="running", round=1,
+            roundStartedAt=iso_at(50), updatedAt=iso_at(20), reportedAt=iso_at(20))])
+        self.write_session("session-w1", [
+            {"type": "turn/end", "seq": 1, "time": first_end, "data": {"turn": 1}},
+            {"type": "turn/start", "seq": 2, "time": first_end + 1000, "data": {"turn": 2}},
+            {"type": "turn/end", "seq": 3, "time": later_end, "data": {"turn": 2}},
+        ], age_minutes=10)
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+        _code, payload, _err = self.sweep()
+        self.assertEqual(payload["silence"]["silent"], [],
+                         "the round was reported after its first turn/end")
+        self.assertEqual([item["taskId"] for item in payload["silence"]["reported"]],
+                         ["T24"])
+        self.assertEqual(payload["silence"]["nudged"], [])
+
+    def test_6_a_new_round_rearms_the_net(self):
+        # The previous round's report must NOT silence the new round.
+        now = time.time()
+
+        def iso_at(minutes_ago):
+            return datetime.datetime.fromtimestamp(
+                now - minutes_ago * 60).astimezone().isoformat(timespec="seconds")
+
+        self.write_state([card(
+            "T25", status="running", round=2,
+            roundStartedAt=iso_at(5), updatedAt=iso_at(20),
+            reportedAt=iso_at(20))])
+        self.write_session("session-w1", [self.turn_end(minutes_ago=4)],
+                           age_minutes=4)
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+        self.sweep()
+        _code, payload, _err = self.sweep()
+        self.assertEqual([item["taskId"] for item in payload["silence"]["silent"]],
+                         ["T25"], "a new round starts unreported even if the old one was")
+        self.assertEqual(len(payload["silence"]["nudged"]), 1)
+
+    def test_7_any_writer_after_turn_end_clears_existing_strikes(self):
+        # Scenario ① uses `report`; this covers the parser/beat path (anyone
+        # successfully updating the card) and proves the strike ledger is cleared
+        # without sending another reminder.
+        now = time.time()
+
+        def iso_at(minutes_ago):
+            return datetime.datetime.fromtimestamp(
+                now - minutes_ago * 60).astimezone().isoformat(timespec="seconds")
+
+        first_end = int((now - 40 * 60) * 1000)
+        self.write_state([card(
+            "T26", status="running", round=1,
+            roundStartedAt=iso_at(50), updatedAt=iso_at(50), reportedAt=iso_at(50))])
+        self.write_session("session-w1", [
+            {"type": "turn/end", "seq": 1, "time": first_end, "data": {"turn": 1}},
+        ], age_minutes=40)
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+        self.sweep(nudge=False)
+        _code, payload, _err = self.sweep(nudge=False)
+        self.assertEqual([item["taskId"] for item in payload["silence"]["silent"]],
+                         ["T26"])
+        self.assertIn("T26", " ".join(self.silence_observations()))
+
+        state = self.read_state()
+        state["tasks"][0]["lastBeatAt"] = iso_at(5)
+        state["tasks"][0]["lastBeatNote"] = "lead beat: 已上报"
+        self.write_state(state["tasks"])
+        _code, payload, _err = self.sweep()
+        self.assertEqual(payload["silence"]["silent"], [])
+        self.assertEqual([item["taskId"] for item in payload["silence"]["reported"]],
+                         ["T26"])
+        self.assertEqual([item["taskId"] for item in payload["silence"]["cleared"]],
+                         ["T26"])
+        self.assertNotIn("T26", " ".join(self.silence_observations()))
+        self.assertEqual(
+            [entry for entry in self.relay_queue() if entry.get("source") == "fleet-silence"],
+            [])
+
+
+class StalledWorkerTests(LifecycleBase):
+    """T369: a worker silent mid-turn is marked ⚠stalled and the lead told once.
+
+    The mark is a field pair (`stalledAt`/`stalledReason`) — never a status — so
+    every existing status consumer keeps working. `turn/end` stays with the
+    silent-worker net: one incident must not alert twice.
+    """
+
+    NOW_MS = int(NOW.timestamp() * 1000)
+
+    def stalled_events(self, minutes_ago, last="assistant/message"):
+        return [
+            {"type": "turn/start", "seq": 1,
+             "time": self.NOW_MS - int((minutes_ago + 5) * 60000)},
+            {"type": last, "seq": 2,
+             "time": self.NOW_MS - int(minutes_ago * 60000)},
+        ]
+
+    def seed(self, task_id="T30", status="running", minutes_ago=12,
+             last="assistant/message", **extra):
+        self.write_state([card(task_id, status=status, **extra)])
+        self.write_session("session-w1", self.stalled_events(minutes_ago, last),
+                           age_minutes=minutes_ago)
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+
+    def detect(self, minutes=None):
+        fleetd._SESSION_TAIL_CACHE.clear()
+        return lifecycle.detect_stalled_workers(
+            fleetd, self.read_state()["tasks"], minutes=minutes, now=NOW)
+
+    def mark(self, minutes=None):
+        items, _skipped = self.detect(minutes=minutes)
+        result = fleetd.apply_stalled_marks(
+            items, notify=True, commander="session-commander", minutes=minutes, now=NOW)
+        return items, result
+
+    def test_silent_past_threshold_is_a_stall(self):
+        self.seed(minutes_ago=12)
+        items, _skipped = self.detect()
+        self.assertEqual([item["taskId"] for item in items], ["T30"])
+        item = items[0]
+        self.assertEqual(item["status"], "running")
+        self.assertAlmostEqual(item["ageMinutes"], 12.0, places=1)
+        self.assertEqual(item["lastEvent"], "assistant/message")
+        self.assertEqual(item["stalledAt"], item["lastActivityAt"])
+        self.assertEqual(item["key"],
+                         "STALL:T30:1:%d" % item["lastActivityMs"])
+
+    def test_below_threshold_is_not_a_stall(self):
+        self.seed(minutes_ago=2)
+        items, _skipped = self.detect()
+        self.assertEqual(items, [])
+
+    def test_turn_end_is_left_to_the_silent_worker_net(self):
+        self.seed(minutes_ago=30, last="turn/end")
+        items, skipped = self.detect()
+        self.assertEqual(items, [], "turn/end must not be double-alerted as a stall")
+        self.assertTrue(any("turn/end" in entry["reason"] for entry in skipped))
+
+    def test_only_running_queued_dispatched_are_in_scope(self):
+        self.write_state([
+            card("T31", status="running"),
+            card("T32", status="queued"),
+            card("T33", status="dispatched"),
+            card("T34", status="verifying"),
+            card("T35", status="needs_decision"),
+            card("T36", status="blocked"),
+            card("T37", status="running", archivedAt=iso_minutes_ago(1)),
+            card("T38", status="running", worker=""),
+        ])
+        self.write_session("session-w1", self.stalled_events(12), age_minutes=12)
+        items, _skipped = self.detect()
+        self.assertEqual([item["taskId"] for item in items], ["T31", "T32", "T33"])
+
+    def test_a_live_tool_call_is_not_stalled(self):
+        self.seed(minutes_ago=1, last="tool/call")
+        items, _skipped = self.detect()
+        self.assertEqual(items, [], "a long command that keeps emitting events is alive")
+
+    def test_mark_notify_once_then_clear_on_recovery(self):
+        self.seed(minutes_ago=12)
+        items, result = self.mark()
+        self.assertEqual([item["taskId"] for item in items], ["T30"])
+        self.assertEqual([entry["taskId"] for entry in result["notified"]], ["T30"])
+        card = self.read_state()["tasks"][0]
+        self.assertEqual(card["status"], "running",
+                         "stalled is an observability field, never a new status")
+        self.assertEqual(card["stalledAt"], items[0]["lastActivityAt"])
+        self.assertIn("assistant/message", card["stalledReason"])
+        self.assertIn("阈值 10", card["stalledReason"])
+        self.assertEqual(card["stalledNotifyKey"], items[0]["key"])
+        queued = [entry for entry in self.relay_queue()
+                  if entry.get("source") == "fleet-stalled"]
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["sessionId"], "session-commander")
+        self.assertIn("T30", queued[0]["text"])
+        self.assertIn("停摆", queued[0]["text"])
+
+        # Repeated pass over the same epoch: mark confirmed, nothing re-sent.
+        _items, second = self.mark()
+        self.assertEqual(second["notified"], [])
+        self.assertEqual(len([entry for entry in self.relay_queue()
+                              if entry.get("source") == "fleet-stalled"]), 1)
+
+        # A new session event is the recovery signal: fields cleared, no alert.
+        self.write_session("session-w1", [
+            {"type": "turn/start", "seq": 1,
+             "time": self.NOW_MS - int(20 * 60000)},
+            {"type": "tool/call", "seq": 2,
+             "time": self.NOW_MS - int(1 * 60000)},
+        ], age_minutes=1)
+        items, result = self.mark()
+        self.assertEqual(items, [])
+        self.assertEqual(result["cleared"], ["T30"])
+        card = self.read_state()["tasks"][0]
+        self.assertNotIn("stalledAt", card)
+        self.assertNotIn("stalledReason", card)
+        self.assertEqual(card["status"], "running")
+        self.assertNotIn("T30", [entry["taskId"] for entry in result["notified"]])
+        self.assertEqual(len([entry for entry in self.relay_queue()
+                              if entry.get("source") == "fleet-stalled"]), 1)
+
+    def test_patrol_marks_but_does_not_double_alert_a_block_notice(self):
+        # patrol already sends a `fleet-block` notice for this exact epoch; the
+        # stalled path must mark the card and stay quiet, or the lead sees two
+        # messages for one incident.
+        self.seed(minutes_ago=12)
+        first = fleetd.patrol_once(notify=True, now=NOW)
+        self.assertEqual([item["taskId"] for item in first["stalled"]["detected"]],
+                         ["T30"])
+        self.assertEqual([entry["taskId"] for entry in first["stalled"]["marked"]],
+                         ["T30"])
+        self.assertEqual(len(self.relay_queue()), 1,
+                         "one incident -> exactly one lead notification")
+        self.assertEqual(self.relay_queue()[0]["source"], "fleet-block")
+        self.assertTrue(any("blocked notice already told the lead" in entry["reason"]
+                            for entry in first["stalled"]["skipped"]))
+
+        second = fleetd.patrol_once(notify=True, now=NOW)
+        self.assertEqual(second["stalled"]["notified"], [])
+        self.assertEqual(len(self.relay_queue()), 1, "a repeated patrol must not re-send")
+        card = self.read_state()["tasks"][0]
+        self.assertEqual(card["status"], "running")
+        self.assertEqual(card["stalledAt"], first["stalled"]["detected"][0]["stalledAt"])
+
+    def test_a_stalled_notice_blocks_a_later_block_notice_and_reminder(self):
+        # The same epoch must yield one message no matter which command saw it
+        # first: sweep --apply tells the lead, patrol must then stay quiet.
+        self.seed(minutes_ago=12)
+        items, _skipped = self.detect()
+        result = fleetd.apply_stalled_marks(
+            items, notify=True, commander="session-commander", now=NOW)
+        self.assertEqual([entry["taskId"] for entry in result["notified"]], ["T30"])
+        self.assertEqual(len([entry for entry in self.relay_queue()
+                              if entry.get("source") == "fleet-stalled"]), 1)
+
+        payload = fleetd.patrol_once(notify=True, now=NOW)
+        self.assertEqual(len(self.relay_queue()), 1,
+                         "one incident, one lead message even across commands")
+        self.assertEqual(payload["blockNotified"][0]["state"], "duplicate")
+        self.assertEqual(payload["reminded"], [])
+
+
+class StalledViewTests(LifecycleBase):
+    """T369: `ls` / `digest` / `next` render the card mark as ⚠stalled(<age>)."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_workspace = fleetd.FLEET_WORKSPACE
+        self.addCleanup(self._restore_workspace)
+        fleetd.FLEET_WORKSPACE = os.path.join(self._tmp.name, "workspace")
+        os.makedirs(os.path.join(fleetd.FLEET_WORKSPACE, "state", "fleet_watch"))
+        fleetd._SESSION_TAIL_CACHE.clear()
+        self.addCleanup(fleetd._SESSION_TAIL_CACHE.clear)
+
+    def _restore_workspace(self):
+        fleetd.FLEET_WORKSPACE = self._saved_workspace
+        fleetd._SESSION_TAIL_CACHE.clear()
+
+    def seed_marked_card(self):
+        self.write_state([card(
+            "T30", status="running", stalledAt=iso_minutes_ago(12),
+            stalledReason="worker 会话自 %s 起无新事件（最后事件=assistant/message，停摆阈值 10 分钟）"
+                          % iso_minutes_ago(12))])
+        self.write_targets({"lead": "session-commander", "w1": "session-w1"})
+        return self.read_state()
+
+    def test_ls_row_and_text_show_the_stalled_label(self):
+        state = self.seed_marked_card()
+        row = fleetd.build_ls_row(state["tasks"][0], now=NOW)
+        self.assertTrue(row["stalled"])
+        self.assertEqual(row["stalledAt"], iso_minutes_ago(12))
+        self.assertEqual(row["stalledLabel"], "⚠stalled(12m)")
+        self.assertIn("⚠stalled(12m)", fleetd._ls_status_text(row))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fleetd.print_ls([{"key": "fleet", "label": "Fleet 自身", "cards": [row]}],
+                            flat=True)
+        self.assertIn("⚠stalled(12m)", out.getvalue())
+        self.assertIn("running ⚠stalled(12m)", out.getvalue())
+
+    def test_digest_lists_the_marked_card(self):
+        state = self.seed_marked_card()
+        payload = fleetd.collect_digest(state, iso_minutes_ago(30), now=NOW)
+        self.assertEqual([item["taskId"] for item in payload["stalled"]], ["T30"])
+        self.assertEqual(payload["counts"]["stalled"], 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fleetd.print_digest(payload)
+        self.assertIn("停摆 1", out.getvalue())
+        self.assertIn("⚠stalled(12m)", out.getvalue())
+
+    def test_next_puts_a_stalled_worker_first(self):
+        self.write_state([card(
+            "T30", status="running", stalledAt=iso_minutes_ago(12),
+            stalledReason="worker 会话无新事件（停摆阈值 10 分钟）",
+            next_action=None)])
+        self.write_session("session-w1", [
+            {"type": "turn/start", "seq": 1,
+             "time": int(NOW.timestamp() * 1000) - 20 * 60000},
+            {"type": "assistant/message", "seq": 2,
+             "time": int(NOW.timestamp() * 1000) - 12 * 60000},
+        ], age_minutes=12)
+        view = fleetd.collect_workspace_view(self.read_state(), now=NOW)
+        view_card = next(item for item in view["cards"] if item["taskId"] == "T30")
+        self.assertTrue(view_card["stalled"])
+        self.assertEqual(view_card["stalledLabel"], "⚠stalled(12m)")
+        rows = fleetd.collect_next(view, fleetd.NEXT_LIMIT)
+        self.assertEqual(rows[0]["taskId"], "T30")
+        self.assertEqual(rows[0]["action"], "unstick")
+        self.assertIn("⚠stalled(12m)", rows[0]["line"])
+        self.assertEqual(len(fleetd.collect_next(view, 0)), 0)
 
 
 if __name__ == "__main__":

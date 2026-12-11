@@ -53,7 +53,7 @@ STATE_DIR = os.environ.get("FLEET_AUDIT_DIR") or os.path.join(os.path.dirname(HE
 JSONL = os.path.join(STATE_DIR, "health-monitor.jsonl")
 ALERTS = os.path.join(STATE_DIR, "health-alerts.log")
 HOME = os.environ.get("FLEET_HOME") or os.path.join(
-    os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"), "fleetcord")
+    os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"), "dsh-fleet")
 PIDFILE = fleet_identity.pidfile_path(HOME, MONITOR_ALIAS)
 LEGACY_PIDFILE = os.path.join(STATE_DIR, "health-monitor.pid")
 MONITOR_LOCK = fleet_identity.lock_path(HOME, MONITOR_ALIAS)

@@ -1,21 +1,16 @@
 #!/usr/bin/env python
-"""GitLab tracker adapter (read-only): turn one MR / branch / commit into facts.
+"""GitLab adapter（只读）—— 把一个 MR / 分支 / commit 的现状变成结构化事实。
 
-Self-contained: token resolution, REST calls and review-note parsing live here.
-It never writes to GitLab, never triggers a job and never posts a comment.
+自包含：token 解析、REST 调用、评审评论解析都在本文件里，不依赖 mr_watch。
+不写 GitLab、不触发 job、不发评论。
 
-Token precedence (fixed):
-  1. environment variable named by `tracker.token_env` (default `GITLAB_TOKEN`)
-  2. token file pointed at by `FLEET_GITLAB_TOKEN_FILE` (disabled by default)
-There is deliberately no remote-URL scraping: credentials never travel through
-a business repository's git config.
+token 解析优先级（固定）：
+  1. 环境变量 `GITLAB_TOKEN`
+  2. `%USERPROFILE%\\.dsh\\config-vault\\gitlab-token.txt`
+  3. 任一仓库 `remote.origin.url` 里的 `oauth2:<token>@`
+token 只在内存里用，绝不打印。
 
-Configuration: `~/.config/fleetcord/config.json` (or `$FLEET_CONFIG`), section
-`tracker`:
-  {"url": "https://gitlab.example.com", "token_env": "GITLAB_TOKEN",
-   "token_file": "", "review_signatures": []}
-
-facts schema:
+facts schema：
   {"object": "mr:<project>!<iid>" | "branch:<name>" | "head:<sha>",
    "kind": "mr" | "branch" | "head",
    "project"..., "iid"...,
@@ -37,7 +32,9 @@ from datetime import datetime
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_BASE_URL = "https://gitlab.example.com"
+DEFAULT_BASE_URL = "https://git.gobies.org"
+DEFAULT_REPOS = [r"D:\backend\backend", r"D:\fofa-frontend-v5"]
+TOKEN_FILE = Path(os.path.expanduser("~")) / ".dsh" / "config-vault" / "gitlab-token.txt"
 TIMEOUT_SEC = 30
 TRACE_MATCH = re.compile(r"ERROR|FAIL|exit status|覆盖率|coverage")
 TRACE_KEEP = 20
@@ -48,51 +45,13 @@ SUGGEST_ROW_RE = re.compile(r"\|\s*[^|\n]*建议\s*\|\s*(\d+)\s*\|")
 COMMIT_LINK_RE = re.compile(r"/commit/([0-9a-f]{7,40})")
 GIT_SHA_RE = re.compile(r"Git 提交[：:]\s*`?([0-9a-f]{7,40})`?")
 BLOCKING_TAG_RE = re.compile(r"\[BLOCKING\]", re.I)
+AI_SIGNATURES = ("Powered by: AI workflow", "issue-webhooks:")
 
 _SECRETS: list[str] = []
 
 
 class AdapterError(RuntimeError):
-    """Fetch failed (network / auth / unexpected GitLab payload); never silent."""
-
-
-def _now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _load_config() -> dict:
-    path = os.environ.get("FLEET_CONFIG") or os.path.join(
-        os.path.expanduser("~"), ".config", "fleetcord", "config.json")
-    try:
-        with open(os.path.expanduser(path), encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-TRACKER_CONFIG = _load_config().get("tracker")
-TRACKER_CONFIG = TRACKER_CONFIG if isinstance(TRACKER_CONFIG, dict) else {}
-
-
-def _tracker(key: str, default=None):
-    value = TRACKER_CONFIG.get(key)
-    if value is not None and value != "":
-        return value
-    return default
-
-
-def _review_signatures() -> tuple[str, ...]:
-    raw = os.environ.get("FLEET_REVIEW_SIGNATURES")
-    if raw is not None:
-        return tuple(item.strip() for item in raw.split(",") if item.strip())
-    configured = _tracker("review_signatures")
-    if isinstance(configured, list):
-        return tuple(str(item) for item in configured if str(item).strip())
-    return ()
-
-
-REVIEW_SIGNATURES = _review_signatures()
+    """抓取失败（网络 / 鉴权 / GitLab 结构异常），必须显式报错。"""
 
 
 def scrub(text: str) -> str:
@@ -103,29 +62,55 @@ def scrub(text: str) -> str:
     return out
 
 
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 # --------------------------------------------------------------------------- #
-# token (env / explicit file only)
+# token（三级来源）
 # --------------------------------------------------------------------------- #
+def _git_remote_url(repo: str) -> str:
+    proc = subprocess.run(["git", "-C", repo, "config", "--get", "remote.origin.url"],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _split_remote(url: str):
+    if not url.lower().startswith("http"):
+        return "", "", None, None
+    rest = url.split("://", 1)[1]
+    host_part, _, _path = rest.partition("/")
+    user = secret = None
+    if "@" in host_part:
+        userinfo, _, host_part = host_part.rpartition("@")
+        if ":" in userinfo:
+            user, _, secret = userinfo.partition(":")
+        else:
+            secret = userinfo
+    return host_part, f"https://{host_part}", user, secret
+
+
 def resolve_token(base_url: str | None = None, repos: list[str] | None = None) -> tuple[str, str, str]:
-    """Return (token, base_url, source). `repos` is accepted for API stability only."""
-    base = str(base_url or _tracker("url", DEFAULT_BASE_URL))
-    env_name = str(_tracker("token_env", "GITLAB_TOKEN") or "GITLAB_TOKEN")
-    env = (os.environ.get(env_name) or "").strip()
+    repos = repos or DEFAULT_REPOS
+    env = (os.environ.get("GITLAB_TOKEN") or "").strip()
     if env:
         _SECRETS.append(env)
-        return env, base, "env " + env_name
-    token_file = os.environ.get("FLEET_GITLAB_TOKEN_FILE") or str(_tracker("token_file", "") or "")
-    if token_file:
-        target = Path(os.path.expanduser(token_file))
+        return env, base_url or DEFAULT_BASE_URL, "env GITLAB_TOKEN"
+    if TOKEN_FILE.exists():
         try:
-            value = target.read_text(encoding="utf-8-sig").strip()
+            value = TOKEN_FILE.read_text(encoding="utf-8").strip()
         except OSError as exc:
-            raise AdapterError(f"cannot read token file: {target} ({exc})") from exc
+            raise AdapterError(f"读取 token 文件失败：{TOKEN_FILE}（{exc}）")
         if value:
             _SECRETS.append(value)
-            return value, base, f"file {target}"
-    raise AdapterError(
-        "no GitLab token: set %s (or FLEET_GITLAB_TOKEN_FILE)" % env_name)
+            return value, base_url or DEFAULT_BASE_URL, f"file {TOKEN_FILE}"
+    for repo in repos:
+        _host, remote_base, user, secret = _split_remote(_git_remote_url(repo))
+        if not secret:
+            continue
+        _SECRETS.append(secret)
+        return secret, base_url or remote_base or DEFAULT_BASE_URL, f"remote origin of {repo}"
+    raise AdapterError("没有可用 token（GITLAB_TOKEN / config-vault 文件 / 带 oauth2 的 remote）")
 
 
 # --------------------------------------------------------------------------- #
@@ -175,7 +160,7 @@ def parse_review_note(note: dict) -> dict | None:
     header = HEADER_RE.search(body)
     is_summary = header is not None or "## code review" in body.lower()
     has_blocking = BLOCKING_TAG_RE.search(body) is not None
-    has_signature = any(sig in body for sig in REVIEW_SIGNATURES)
+    has_signature = any(sig in body for sig in AI_SIGNATURES)
     if not (is_summary or (has_blocking and has_signature)):
         return None
     block = BLOCK_ROW_RE.search(body)
@@ -198,55 +183,16 @@ def parse_review_note(note: dict) -> dict | None:
     }
 
 
-def _norm_sha(value) -> str:
-    return str(value or "").strip().lower()
-
-
-def _same_sha(left, right) -> bool:
-    """Compare a review note's (possibly short) SHA with the MR head."""
-    a, b = _norm_sha(left), _norm_sha(right)
-    if len(a) < 7 or len(b) < 7:
-        return False
-    return a == b or b.startswith(a) or a.startswith(b)
-
-
 def latest_review(project: str, iid: str, token: str, base: str) -> tuple[dict, str]:
-    """Latest review note, but ONLY when it reviewed the current MR head.
-
-    A note without a SHA, or one whose SHA is an older head, must not be
-    reported as the current verdict: it would freeze a new head on an old
-    approval/rejection. Those cases return `unknown` with `stale=True`.
-    """
     mr = fetch_mr(token, base, project, iid)
-    head = _norm_sha(mr.get("sha") or (mr.get("diff_refs") or {}).get("head_sha") or "")
+    head = mr.get("sha") or (mr.get("diff_refs") or {}).get("head_sha") or ""
     reviews = [r for r in (parse_review_note(n) for n in fetch_notes(token, base, project, iid)) if r]
-    verdict = {
-        "value": "unknown", "blocking": 0, "suggestions": 0, "note_id": None,
-        "at": None, "head_sha": "", "current_head": head, "stale": False,
-        "reason": "no review note",
-    }
-    if not reviews:
-        return verdict, head
-    latest = reviews[-1]
-    reviewed_head = _norm_sha(latest.get("head_sha"))
-    if not reviewed_head or not _same_sha(reviewed_head, head):
-        verdict.update({
-            "stale": True,
-            "head_sha": reviewed_head,
-            "reason": ("review note has no SHA" if not reviewed_head
-                       else "latest review is for another commit"),
-        })
-        return verdict, head
-    verdict.update({
-        "value": latest["verdict"],
-        "blocking": latest["blocking"],
-        "suggestions": latest["suggestions"],
-        "note_id": latest["note_id"],
-        "at": latest["created_at"],
-        "head_sha": head,
-        "stale": False,
-        "reason": "",
-    })
+    latest = reviews[-1] if reviews else None
+    verdict = {"value": "unknown", "blocking": 0, "suggestions": 0, "note_id": None, "at": None}
+    if latest:
+        verdict = {"value": latest["verdict"], "blocking": latest["blocking"],
+                   "suggestions": latest["suggestions"], "note_id": latest["note_id"], "at": latest["created_at"],
+                   "head_sha": latest.get("head_sha")}
     return verdict, head
 
 
@@ -318,22 +264,10 @@ def head_relation(repo: str | None, remote_head: str, expected_branch: str | Non
     _c, branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if expected_branch and branch and branch != expected_branch:
         return {"local_head": local, "head_rel": "offbranch", "local_branch": branch}
-    if not remote_head:
-        return {"local_head": local, "head_rel": "unknown", "local_branch": branch,
-                "error": "remote head is empty"}
     if local == remote_head:
         return {"local_head": local, "head_rel": "same", "local_branch": branch}
-    # A head that was never fetched cannot be compared: `merge-base --is-ancestor`
-    # would exit 128 (missing object), which must not be read as "diverged".
-    exists, _detail = _git(repo, "cat-file", "-e", "%s^{commit}" % remote_head)
-    if exists != 0:
-        return {"local_head": local, "head_rel": "unknown", "local_branch": branch,
-                "error": "remote head %s is not fetched" % str(remote_head)[:8]}
     remote_in_local, _ = _git(repo, "merge-base", "--is-ancestor", remote_head, local)
     local_in_remote, _ = _git(repo, "merge-base", "--is-ancestor", local, remote_head)
-    if remote_in_local not in (0, 1) or local_in_remote not in (0, 1):
-        return {"local_head": local, "head_rel": "unknown", "local_branch": branch,
-                "error": "git merge-base failed (%s/%s)" % (remote_in_local, local_in_remote)}
     relation = "ahead" if remote_in_local == 0 else ("behind" if local_in_remote == 0 else "diverged")
     return {"local_head": local, "head_rel": relation, "local_branch": branch}
 

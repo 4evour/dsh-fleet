@@ -68,7 +68,7 @@ class ProactiveTestBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = pathlib.Path(self._tmp.name)
         self._saved = (fleetd.HOME, fleetd.SESSIONS)
-        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.HOME = str(self.root / "dsh-fleet")
         fleetd.SESSIONS = str(self.root / "sessions")
         os.makedirs(fleetd.HOME, exist_ok=True)
         os.makedirs(fleetd.SESSIONS, exist_ok=True)
@@ -258,7 +258,7 @@ class DigestTests(ProactiveTestBase):
             task("T03", status="verifying", updatedAt="2026-11-30T09:00:00+08:00",
                  note="旧产出"),
             task("T04", status="verifying", updatedAt="2026-11-30T10:07:00+08:00",
-                 note="新产出", evidence=[{"path": "/work/e.txt"}]),
+                 note="新产出", evidence=[{"path": "D:/e.txt"}]),
         ])
         payload = fleetd.collect_digest(
             self.read_state(), "2026-11-30T10:00:00+08:00", now=NOW)

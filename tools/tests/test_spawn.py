@@ -434,7 +434,7 @@ class CommandSpawnTests(SpawnTestBase):
             "fleetd.append_spawn_request(json.loads(sys.argv[2]))\n",
             encoding="utf-8",
         )
-        env = dict(os.environ, DSH_HOME=str(self.home), FLEET_HOME=str(self.home / "fleetcord"))
+        env = dict(os.environ, DSH_HOME=str(self.home), FLEET_HOME=str(self.home / "dsh-fleet"))
         procs = []
         for index in range(4):
             request = {
@@ -447,7 +447,7 @@ class CommandSpawnTests(SpawnTestBase):
                 [sys.executable, str(child), str(tools_dir), json.dumps(request, ensure_ascii=False)],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
         self.assertEqual([proc.wait(timeout=60) for proc in procs], [0, 0, 0, 0])
-        queue = self.home / "fleetcord" / "spawn-queue.jsonl"
+        queue = self.home / "dsh-fleet" / "spawn-queue.jsonl"
         lines = [json.loads(line) for line in queue.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(sorted(item["id"] for item in lines), ["spawn-c0", "spawn-c1", "spawn-c2", "spawn-c3"])
 
@@ -663,7 +663,7 @@ class CommandSpawnTests(SpawnTestBase):
         tools_dir = self.home / "tools"
         tools_dir.mkdir()
         (tools_dir / "fleetd.py").write_bytes(pathlib.Path(fleetd.__file__).read_bytes())
-        env = dict(os.environ, DSH_HOME=str(self.home), FLEET_HOME=str(self.home / "fleetcord"))
+        env = dict(os.environ, DSH_HOME=str(self.home), FLEET_HOME=str(self.home / "dsh-fleet"))
         command = [sys.executable, str(tools_dir / "fleetd.py"), "spawn", "t16",
                    "--cwd", str(self.home), "--title", "T16 抢别名", "--prompt", "干活",
                    "--timeout", "2", "--address-timeout", "0.2", "--poll", "0.01",
@@ -673,7 +673,7 @@ class CommandSpawnTests(SpawnTestBase):
         outcomes = [(proc.wait(timeout=60), proc.stderr.read().decode("utf-8", "replace")) for proc in procs]
         self.assertEqual(sorted(code for code, _ in outcomes), [1, 4],
                          "one waits for the host, the other is refused before any session exists")
-        queue = self.home / "fleetcord" / "spawn-queue.jsonl"
+        queue = self.home / "dsh-fleet" / "spawn-queue.jsonl"
         queued = [line for line in queue.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(queued), 1, "only the winner may ask the host to create a Session")
         refused = [text for code, text in outcomes if code == 1][0]

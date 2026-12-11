@@ -1,4 +1,4 @@
-"""用户要求台账 + 自动审计的测试。
+"""用户要求台账 + 自动审计（T217）的测试。
 
 Run:  python -m unittest tools.tests.test_requirements -v
   （pytest 亦可：python -m pytest tools/tests/test_requirements.py -q）
@@ -36,7 +36,7 @@ class RequirementsTestBase(unittest.TestCase):
         self._saved = {name: getattr(fleetd, name)
                        for name in ("HOME", "SESSIONS", "TARGETS_FILE", "FLEET_WORKSPACE")}
         self._saved_req_env = os.environ.pop("FLEET_REQUIREMENTS_FILE", None)
-        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.HOME = str(self.root / "dsh-fleet")
         fleetd.SESSIONS = str(self.root / "sessions")
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
         fleetd.FLEET_WORKSPACE = str(self.root / "workspace")
@@ -193,7 +193,7 @@ class LedgerCommandTests(RequirementsTestBase):
     def test_cli_exit_codes(self):
         code, out, _ = self.run_cli(fleetd.command_req_add, quote="用户：命令行",
                                     requirement="命令行也能加", card="T217",
-                                    status=None, evidence=["docs/orchestrator-protocol.md"], json=False)
+                                    status=None, evidence=["docs/requirements.md"], json=False)
         self.assertEqual(code, 0)
         self.assertIn("R01", out)
 
@@ -227,7 +227,7 @@ class AuditTests(RequirementsTestBase):
         fleetd.add_requirement(quote="用户：确认制", requirement="落地要用户确认", card="T217")
         unconfirmed = fleetd.add_requirement(quote="用户：要证据", requirement="落地必须有证据")
         fleetd.land_requirement("R02", ["docs/orchestrator-protocol.md"])
-        fleetd.land_requirement("R03", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R03", ["docs/mr-aicr-protocol.md"])
         return unconfirmed
 
     def test_audit_lists_three_buckets(self):
@@ -259,7 +259,7 @@ class AuditTests(RequirementsTestBase):
 
     def test_all_confirmed_yields_empty_line(self):
         fleetd.add_requirement(quote="用户：一条", requirement="唯一要求")
-        fleetd.land_requirement("R01", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R01", ["docs/requirements.md"])
         fleetd.confirm_requirement("R01")
         audit = fleetd.load_requirements_audit()
         self.assertEqual(fleetd.requirements_audit_line(audit), "")
@@ -284,7 +284,7 @@ class BriefOverviewTests(RequirementsTestBase):
         state["tasks"] = [{
             "id": "T217", "title": "要求台账", "status": "passed", "round": 1,
             "workerSessionId": "", "acceptance": {"passed": 3, "failed": 0},
-            "workspace": "/work/fleetcord",
+            "workspace": "D:\\dsh-fleet",
         }]
         return fleetd.collect_workspace_view(state)
 
@@ -338,7 +338,7 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
             self.args(), state, errors, fleetd._now_local())["state"], "clear")
 
         fleetd.add_requirement(quote="用户：心跳", requirement="每轮汇报有心跳行")
-        fleetd.land_requirement("R01", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R01", ["docs/requirements.md"])
         first = fleetd._watch_requirements_audit(self.args(), state, errors, fleetd._now_local())
         self.assertEqual(first["state"], "pushed")
         self.assertIn("要求台账", first["text"])
@@ -358,7 +358,7 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
 
         # 全部确认后：清签名，不推「无」
         fleetd.confirm_requirement("R01")
-        fleetd.land_requirement("R02", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R02", ["docs/requirements.md"])
         fleetd.confirm_requirement("R02")
         cleared = fleetd._watch_requirements_audit(self.args(), state, errors, fleetd._now_local())
         self.assertEqual(cleared["state"], "clear")
@@ -367,7 +367,7 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
 
     def test_dry_run_never_writes(self):
         fleetd.add_requirement(quote="用户：干跑", requirement="干跑不落盘")
-        fleetd.land_requirement("R01", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R01", ["docs/requirements.md"])
         result = fleetd._watch_requirements_audit(
             self.args(dry_run=True), {"commanderSessionId": "s"}, [],
             fleetd._now_local())
@@ -377,7 +377,7 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
 
     def test_no_target_is_not_an_error(self):
         fleetd.add_requirement(quote="用户：无人可推", requirement="没有 commander 时静默")
-        fleetd.land_requirement("R01", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R01", ["docs/requirements.md"])
         errors = []
         result = fleetd._watch_requirements_audit(self.args(), {}, errors, fleetd._now_local())
         self.assertEqual(result["state"], "no-target")
@@ -387,10 +387,10 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
     def test_notify_alias_is_enqueued_as_session_id(self):
         """The relay host only understands session ids; never enqueue "lead"."""
         pathlib.Path(fleetd.TARGETS_FILE).write_text(json.dumps({
-            "lead": "session-00000000-0000-0000-0000-000000000000",
+            "lead": "session-42f30fe5-5152-4c21-ac7f-03265e18e586",
         }), encoding="utf-8")
         fleetd.add_requirement(quote="用户：别名要解析", requirement="心跳别名必须落成 session id")
-        fleetd.land_requirement("R01", ["docs/orchestrator-protocol.md"])
+        fleetd.land_requirement("R01", ["docs/requirements.md"])
         errors = []
         result = fleetd._watch_requirements_audit(
             self.args(notify="lead"), {"commanderSessionId": "session-other"},
@@ -398,12 +398,12 @@ class WatchOnlyOnChangeTests(RequirementsTestBase):
         self.assertEqual(result["state"], "pushed")
         record = json.loads(self.relay_lines()[0])
         self.assertEqual(record["sessionId"],
-                         "session-00000000-0000-0000-0000-000000000000")
+                         "session-42f30fe5-5152-4c21-ac7f-03265e18e586")
         self.assertEqual(errors, [])
 
 
 class BackfillTests(RequirementsTestBase):
-    """回填的 11 条历史要求必须可重放、幂等、不替用户确认。"""
+    """T217 回填（+T222 的 R11）：11 条历史要求必须可重放、幂等、不替用户确认。"""
 
     def test_backfill_is_idempotent_and_complete(self):
         import requirements_backfill as backfill
@@ -433,15 +433,17 @@ class BackfillTests(RequirementsTestBase):
         self.assertEqual(audit["counts"]["pending"], 1)
         self.assertEqual(audit["counts"]["noEvidence"], 0)
 
-    def test_backfill_contains_pipeline_review_trigger_requirement(self):
-        """R11：push 后立即触发流水线评审，不等别的环节。"""
+    def test_backfill_contains_aicr_trigger_requirement(self):
+        """R11（T222）：push 后立即触发 AICR，不等流水线。"""
         import requirements_backfill as backfill
 
         backfill.apply()
-        entries = self.ledger()["requirements"]
-        entry = next(item for item in entries if "/code-review-by-mr" in item["requirement"])
+        by_card = {entry["cardId"]: entry for entry in self.ledger()["requirements"]}
+        self.assertIn("T222", by_card)
+        entry = by_card["T222"]
         self.assertEqual(entry["id"], "R11")
-        self.assertIn("不要等别的环节", entry["sourceQuote"])
+        self.assertIn("不要等待流水线", entry["sourceQuote"])
+        self.assertIn("/code-review-by-mr", entry["requirement"])
         self.assertIn("5 分钟内", entry["requirement"])
         self.assertEqual(entry["status"], "landed")
         self.assertTrue(entry["evidence"])

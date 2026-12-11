@@ -19,7 +19,7 @@ class SendQueueParsingTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = pathlib.Path(self._tmp.name)
-        self.home = self.root / "fleetcord"
+        self.home = self.root / "dsh-fleet"
         self.home.mkdir()
         self.targets = self.root / "targets.json"
         self.targets.write_text(json.dumps({"lead": "session-test-lead-000000000000"}), encoding="utf-8")

@@ -53,7 +53,7 @@ import fleet_identity  # noqa: E402
 
 WATCHDOG_SCRIPT = os.path.abspath(__file__)
 FLEET_HOME = os.environ.get("FLEET_HOME") or os.path.join(
-    os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"), "fleetcord")
+    os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"), "dsh-fleet")
 LOG = os.path.join(FLEET_HOME, "sidecar-watchdog.log")
 OUT = os.path.join(FLEET_HOME, "fleetd-watch.out.log")
 ERR = os.path.join(FLEET_HOME, "fleetd-watch.err.log")

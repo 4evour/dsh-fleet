@@ -333,6 +333,18 @@ class FleetTargetsTest(unittest.TestCase):
             self.assertEqual(pathlib.Path(fleet_targets.default_dest()), custom)
         self.assertEqual(self.fleetd_registry_path(env), custom)
 
+    def test_default_dest_without_overrides_matches_what_fleetd_reads(self):
+        # Review round 3, blocking 1: with neither FLEET_WORKSPACE nor
+        # FLEET_WORKSPACES_FILE set, `init` must write the registry that
+        # `fleetd watch/inbox/beat` actually reads. Both fall back to the repo
+        # root (sidecar-watchdog starts the watch with FLEET_WORKSPACE=<repo>).
+        env = self.isolated_env(FLEET_CONFIG=str(self.root / "no-config.json"))
+        self.assertNotIn("FLEET_WORKSPACE", env)
+        with mock.patch.dict(os.environ, env, clear=True):
+            dest = pathlib.Path(fleet_targets.default_dest())
+        self.assertEqual(dest, self.fleetd_registry_path(env))
+        self.assertEqual(dest, TOOLS.parent / "state" / "fleet_watch" / "targets.json")
+
     def test_validate_expands_tilde_like_init(self):
         home = self.root / "home"
         home.mkdir()

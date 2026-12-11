@@ -1,16 +1,16 @@
-"""回填早期散在对话/文档里的 11 条 Fleet 要求（幂等、可重放）。
+"""回填 T217 之前散在对话/文档里的 11 条 Fleet 要求（幂等、可重放）。
 
 为什么要有这个脚本：要求台账只活在机器状态里，换机/换 HOME 就还是会丢。这里把
-「早期已知的 10 条要求 + 第 11 条流水线评审触发要求」写成可重放的数据，跑一次就能把台账补回
+「T217 开工前已知的 10 条要求 + T222 的 AICR 触发新要求」写成可重放的数据，跑一次就能把台账补回
 `state\\requirements.json`（只补缺的条目，已有条目一律不动：不覆盖状态、不覆盖确认）。
 
-用法（在仓库根下）：
-    python tools/requirements_backfill.py                  # 写真实 HOME（$DSH_HOME/fleetcord）
-    python tools/requirements_backfill.py --dry-run --json # 只打印会补哪几条
-    python tools/requirements_backfill.py --home <dir>     # 写到指定 FLEET_HOME（演练/测试）
+用法（在 D:\\dsh-fleet 下）：
+    python tools\\requirements_backfill.py                 # 写真实 HOME（%USERPROFILE%\\.dsh\\dsh-fleet）
+    python tools\\requirements_backfill.py --dry-run --json # 只打印会补哪几条
+    python tools\\requirements_backfill.py --home <dir>     # 写到指定 FLEET_HOME（演练/测试）
 
 来源：用户历次提出的 Fleet 基建要求（任务书清单 + 已落地的规范文档）。
-sourceQuote 是用户原话摘录；evidence 是「要求已落地」的可查文件。
+sourceQuote 是用户原话摘录；evidence 是「要求已落地」的可查文件，卡片号能给就给。
 """
 import argparse
 import json
@@ -24,19 +24,18 @@ if TOOLS not in sys.path:
 import fleetd  # noqa: E402
 
 # 11 条已知要求（顺序即回填顺序，未落地/受阻的也照实写，不粉饰）。
-# 卡片号一律留空：这份数据记的是「要求」本身，公开仓库里不引用任何内部任务编号。
 REQUIREMENTS = [
     {
         "quote": "每轮汇报里要有心跳，不要等我催进度",
         "requirement": "心跳汇报：worker 运行中按步报进度、总监工侧有常驻心跳，不结束回合也能看到进展",
-        "card": "",
+        "card": "T203",
         "status": "landed",
         "evidence": ["tools/fleetd.py", "docs/fleet-operator-playbook.md"],
     },
     {
         "quote": "每轮汇报末尾固定一段「待你确认」",
         "requirement": "待确认格式：每轮汇报末尾固定「待你确认」段，列未确认产出/决策与要求台账条目，没有就写「无」",
-        "card": "",
+        "card": "T217",
         "status": "landed",
         "evidence": ["tools/fleetd.py", "docs/orchestrator-protocol.md"],
     },
@@ -57,49 +56,49 @@ REQUIREMENTS = [
     {
         "quote": "推送前必须跑本地 review，和 CI 用同一套门禁",
         "requirement": "本地 review 同步：推送前跑 local-review（--prelint --gates --gates-enforce），exit 0 才推",
-        "card": "",
+        "card": "T202",
         "status": "landed",
         "evidence": ["docs/fleet-operator-playbook.md", "tools/fleetd.py"],
     },
     {
-        "quote": "本地门禁要和 CI 对齐；跑不了的集成测试别硬接",
-        "requirement": "本地门禁对齐：fleetd review 默认带 CI 同款 --gates/--gates-enforce；跑不了的集成测试就不接，不能用 no-gates 冒充 CI",
-        "card": "",
+        "quote": "本地门禁要和 CI 对齐；ES/Doris 集成跑不了就别硬接",
+        "requirement": "本地门禁对齐：fleetd review 默认带 CI 同款 --gates/--gates-enforce；ES/Doris 集成跑不了就不接，不能用 no-gates 冒充 CI",
+        "card": "T202",
         "status": "landed",
         "evidence": ["tools/fleetd.py", "docs/orchestrator-protocol.md"],
     },
     {
-        "quote": "流水线评审是自动触发的，别把本地 review 当线上评审通过",
-        "requirement": "流水线评审自动触发：push/webhook 触发后冻结分支，只有阻塞才改，本地 review exit 0 ≠ 线上评审通过",
-        "card": "",
+        "quote": "AICR 是 pipeline 自动触发的，别把本地 review 当 AICR 通过",
+        "requirement": "AICR 由 pipeline 自动触发：push/webhook 触发后冻结分支，只有阻塞才改，本地 review exit 0 ≠ AICR 通过",
+        "card": "T173",
         "status": "landed",
-        "evidence": ["docs/orchestrator-protocol.md", "docs/fleet-operator-playbook.md"],
+        "evidence": ["docs/mr-aicr-protocol.md", "docs/orchestrator-protocol.md"],
     },
     {
-        "quote": "集成测试复用现有 fixture，不新增 seed 行/列，不改 manifest",
-        "requirement": "seed 口径：集成测试复用现有 fixture——assets.jsonl 只改现有行的列、不新增行，manifest.json 不改，新场景运行期注入 + teardown",
-        "card": "",
+        "quote": "证书类测试复用现有 fixture，不新增 seed 行/列，不改 manifest",
+        "requirement": "seed 口径：证书类测试复用现有 fixture——assets.jsonl 只改现有行的列、不新增行，manifest.json 不改，新场景运行期注入 + teardown",
+        "card": "T136",
         "status": "landed",
-        "evidence": ["docs/fleet-operator-playbook.md", "docs/orchestrator-protocol.md"],
+        "evidence": ["docs/mr-aicr-protocol.md", "state/docs-archive/MR-3982-r3.md"],
     },
     {
         "quote": "我没点头的不算过，只有我确认了才算确认",
         "requirement": "用户确认制：要求/产出的「已落地」不等于用户确认，confirmedByUser 只能由用户确认动作置真",
-        "card": "",
+        "card": "T217",
         "status": "landed",
-        "evidence": ["tools/fleetd.py", "docs/orchestrator-protocol.md"],
+        "evidence": ["tools/fleetd.py", "docs/requirements.md"],
     },
     {
         "quote": "历史卡片要清账，别让旧卡一直挂着",
         "requirement": "历史清账：旧卡按 passed/暂停/归档规则收口，运行中僵尸卡要能看见并清掉",
-        "card": "",
+        "card": "T132",
         "status": "pending",
-        "evidence": ["docs/fleet-operator-playbook.md"],
+        "evidence": ["state/docs-archive/checkpoint.md"],
     },
     {
-        "quote": "每次 push 直接触发流水线评审，不要等别的环节",
-        "requirement": "每次 push 后 5 分钟内出现 /code-review-by-mr 触发评论或流水线评审记录",
-        "card": "",
+        "quote": "下次直接触发aicr吧，不要等待流水线了",
+        "requirement": "每次 push 后 5 分钟内出现 /code-review-by-mr 触发评论或 AICR tracked 评论",
+        "card": "T222",
         "status": "landed",
         "evidence": ["tools/fleetd.py", "docs/orchestrator-protocol.md",
                      "docs/fleet-operator-playbook.md"],

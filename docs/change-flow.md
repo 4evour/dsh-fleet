@@ -12,8 +12,8 @@
 
 ## 铁律：运行时配置只在本地 state
 
-- 真实的 `targets.json` 只活在**本机状态目录**，不进仓库：
-  - 工作区登记表：`$FLEET_WORKSPACE/state/fleet_watch/targets.json`，默认 `~/.dsh/fleetcord/state/fleet_watch/targets.json`；
+- 真实的 `targets.json` 只活在本机、不进仓库（两个同名文件别混：登记表在仓库根的 `state/`，别名表在 `$FLEET_HOME`）：
+  - 工作区登记表：`$FLEET_WORKSPACE/state/fleet_watch/targets.json`，默认 `<仓库根>/state/fleet_watch/targets.json`（与 `sidecar-watchdog` 启动的 `watch` 同一路径）。旧版默认在 `$FLEET_HOME` 下的登记表不会再被读取：请重新 `init`，或把 `FLEET_WORKSPACES_FILE` 指回旧文件；
   - 别名表：`$FLEET_HOME/targets.json`（`别名 -> session id`，和工作区登记表不是同一个文件）。
 - 仓库里只放**脱敏模板** `examples/targets.example.json`。它和真实配置同构，但不含任何本机路径、真实会话 id、真实 MR 或内部项目号。
 - `.gitignore` 已排除 `state/`、`logs/`、`*.jsonl`；不要用 `git add -f` 绕过。
@@ -109,8 +109,8 @@ python tools/fleet_targets.py init --force         # 确认要重置时才用
 # CLI 侧：新代码是否在跑（重启后看启动时间/心跳）
 python tools/fleetd.py watch --once --json
 
-# 运行时配置：本机 targets.json 是否合法、是否被读到
-python tools/fleet_targets.py validate ~/.dsh/fleetcord/state/fleet_watch/targets.json --strict
+# 运行时配置：本机 targets.json 是否合法、是否被读到（默认在仓库根 state/fleet_watch/）
+python tools/fleet_targets.py validate state/fleet_watch/targets.json --strict
 
 # bundle 侧：改动是否已构建、已挂载
 node packages/fleetcord/scripts/build.mjs --check

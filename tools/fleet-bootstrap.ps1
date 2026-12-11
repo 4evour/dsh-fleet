@@ -49,7 +49,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$TaskName = "Fleetcord-Sidecars"
+$TaskName = "DSH-Fleet-Sidecars"
 $MonitorInterval = 90
 
 # -WhatIf is honored only for the scheduled-task registration. Clearing the
@@ -58,7 +58,7 @@ $MonitorInterval = 90
 $whatIfRequested = [bool]$WhatIfPreference
 $WhatIfPreference = $false
 
-# Detached launch (same idea as winspawn.spawn_detached_hidden):
+# Detached launch (same idea as D:\local-review\winspawn.spawn_detached_hidden):
 # the child gets real log file handles, stdin=DEVNULL, CREATE_NO_WINDOW and a
 # hidden STARTUPINFO, so it survives this PowerShell and shows no console.
 # A plain Start-Process -RedirectStandardOutput keeps the child attached to a
@@ -153,7 +153,7 @@ $Repo = Split-Path -Parent $Tools
 $DshHome = $env:DSH_HOME
 if ([string]::IsNullOrEmpty($DshHome)) { $DshHome = Join-Path $env:USERPROFILE ".dsh" }
 $FleetHome = $env:FLEET_HOME
-if ([string]::IsNullOrEmpty($FleetHome)) { $FleetHome = Join-Path $DshHome "fleetcord" }
+if ([string]::IsNullOrEmpty($FleetHome)) { $FleetHome = Join-Path $DshHome "dsh-fleet" }
 $AuditDir = $env:FLEET_AUDIT_DIR
 if ([string]::IsNullOrEmpty($AuditDir)) { $AuditDir = Join-Path $Repo "state\ux-audit" }
 $LegacyMonitorPidfile = Join-Path $AuditDir "health-monitor.pid"
@@ -343,10 +343,38 @@ $registerInfo = [ordered]@{
     output = @()
 }
 if ($Register -and -not $whatIfRequested) {
-    $registerOutput = & schtasks.exe /Create /TN $TaskName /SC ONLOGON /RL LIMITED /TR $registerInfo["action"] /F 2>&1
-    $registerInfo["exitCode"] = $LASTEXITCODE
-    $registerInfo["output"] = @($registerOutput | ForEach-Object { [string]$_ })
-    if ($LASTEXITCODE -ne 0) { $failed += "register-failed" }
+    $registerLog = @()
+    $registerCode = 1
+    # schtasks.exe stays the primary path. On hosts where it is denied even for
+    # the current user's own task ("Access is denied" from /Create /F), fall back
+    # to the Task Scheduler cmdlets, which use the same per-user ACL successfully.
+    $savedEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $schtasksOutput = & schtasks.exe /Create /TN $TaskName /SC ONLOGON /RL LIMITED /TR $registerInfo["action"] /F 2>&1
+        $registerCode = $LASTEXITCODE
+        $registerLog += @($schtasksOutput | ForEach-Object { "schtasks: " + [string]$_ })
+    } catch {
+        $registerLog += ("schtasks: " + $_.Exception.Message)
+    } finally {
+        $ErrorActionPreference = $savedEap
+    }
+    if ($registerCode -ne 0) {
+        try {
+            $registerUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '"')
+            $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $registerUser
+            $taskPrincipal = New-ScheduledTaskPrincipal -UserId $registerUser -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $TaskName -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Force -ErrorAction Stop | Out-Null
+            $registerCode = 0
+            $registerLog += ("Register-ScheduledTask: registered " + $TaskName)
+        } catch {
+            $registerLog += ("Register-ScheduledTask: " + $_.Exception.Message)
+        }
+    }
+    $registerInfo["exitCode"] = $registerCode
+    $registerInfo["output"] = @($registerLog)
+    if ($registerCode -ne 0) { $failed += "register-failed" }
 }
 
 $countsOk = $true

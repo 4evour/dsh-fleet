@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Repair task-card worker bindings and stale statuses in state.json.
 
 Fixes the two data defects found by the 2026-11-26 audit:
@@ -73,6 +73,9 @@ def report(state, stale_hours):
 def apply_repairs(state, set_workers, downgrade_stale, stale_hours, normalize_hidden=False):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     changed = []
+    # Kept apart from `changed`: a refused request is not a state mutation, so it
+    # must not trigger a state write or a success exit.
+    refusals = []
     commander = state.get("commanderSessionId")
     for task in state.get("tasks") or []:
         if not isinstance(task, dict):
@@ -82,8 +85,17 @@ def apply_repairs(state, set_workers, downgrade_stale, stale_hours, normalize_hi
         if forced is not None:
             if not fleetd.session_dir_exists(forced):
                 raise SystemExit("refusing: %s target session does not exist: %s" % (tid, forced))
+            # Same rule as spawn/backfill: a binding the host would blank (worker
+            # == reporter or == commander) must never be written here either.
+            rejection = fleetd.worker_bind_rejection(forced, task, commander=commander)
+            if rejection is not None:
+                refusals.append("%s worker NOT set (%s): %s" % (tid, forced, rejection))
+                continue
             if task.get("workerSessionId") != forced:
                 task["workerSessionId"] = forced
+                # Mark it fleetd-written so the 200-card cap cannot evict it.
+                if not isinstance(task.get("source"), str) or task.get("source") == "":
+                    task["source"] = fleetd.SPAWN_CARD_SOURCE
                 task["updatedAt"] = now
                 changed.append("%s worker -> %s" % (tid, forced))
             continue
@@ -117,7 +129,7 @@ def apply_repairs(state, set_workers, downgrade_stale, stale_hours, normalize_hi
                            % (len(hidden), len(dropped)))
     if changed:
         state["updatedAt"] = now
-    return changed
+    return changed, refusals
 
 
 def main(argv=None):
@@ -151,10 +163,22 @@ def main(argv=None):
         with open(fleetd.state_path(), "rb") as handle:
             original = handle.read()
         state = json.loads(original.decode("utf-8"))
-        changed = apply_repairs(state, set_workers, args.downgrade_stale, args.stale_hours, args.normalize_hidden)
+        # Decide ownership BEFORE apply_repairs bumps `updatedAt`: for a card whose
+        # `source` was dropped by the host, report_owned_task can only trust the
+        # ledger, and the coverage rule needs the OLD updatedAt to match it.
+        authority = fleetd.load_report_authority()
+        owned_ids = {str(task.get("id", "")).upper()
+                     for task in state.get("tasks") or []
+                     if isinstance(task, dict) and fleetd.report_owned_task(task, authority)}
+        changed, refusals = apply_repairs(state, set_workers, args.downgrade_stale,
+                                          args.stale_hours, args.normalize_hidden)
+        for refusal in refusals:
+            print("refused: %s" % refusal, file=sys.stderr)
         if not changed:
+            # A refused request changes nothing: never write state or report a
+            # success for it.
             print("nothing to repair")
-            return 0
+            return 1 if refusals else 0
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         backup = fleetd.state_path() + ".bak-repair-" + stamp
         shutil.copyfile(fleetd.state_path(), backup)
@@ -162,16 +186,28 @@ def main(argv=None):
             print("state changed under the lock; aborting repair (retry)")
             return 1
         anchor = state.get("updatedAt")
+        authority_warnings = []
         for task in state.get("tasks") or []:
-            if (isinstance(task, dict) and task.get("source") == "fleetd-report"
-                    and task.get("updatedAt") == anchor):
-                fleetd._sync_archive_authority(task, state["tasks"], anchor, True, [])
+            # Both fleetd writers own their cards; re-anchor each one the repair
+            # just bumped (using the ownership decided before the bump).
+            if (isinstance(task, dict) and task.get("updatedAt") == anchor
+                    and str(task.get("id", "")).upper() in owned_ids):
+                fleetd._sync_archive_authority(task, state["tasks"], anchor, True,
+                                               authority_warnings)
+    for warning in authority_warnings:
+        print("warning: %s" % warning, file=sys.stderr)
+    if authority_warnings:
+        print("partial repair: report-authority.json was not re-anchored; "
+              "re-run after fixing the ledger", file=sys.stderr)
     print("\nrepaired:")
     for line in changed:
         print("  - " + line)
     print("backup: %s" % backup)
     print("rollback: Copy-Item \"%s\" \"%s\" -Force" % (backup, fleetd.state_path()))
-    return 0
+    if refusals and changed:
+        print("partial repair: %d request(s) were refused; state.json only carries "
+              "the accepted ones" % len(refusals), file=sys.stderr)
+    return 1 if (authority_warnings or refusals) else 0
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from unittest import mock
 TOOLS = pathlib.Path(__file__).resolve().parents[1]
 WATCHDOG = TOOLS / "sidecar-watchdog.py"
 
-DASHBOARD_CMDLINE = '"py.exe" /work/fleetcord/tools/fleetd.py watch --notify lead --interval 30'
+DASHBOARD_CMDLINE = '"py.exe" D:\\dsh-fleet\\tools\\fleetd.py watch --notify lead --interval 30'
 
 
 def load_watchdog():
@@ -103,7 +103,7 @@ class WatchSupervisorTests(unittest.TestCase):
     def test_alive_pid_with_foreign_cmdline_is_unverified_not_restarted(self):
         pid = os.getpid()
         self.write_pid(pid)
-        self.write_lock(pid, '"py.exe" /work/fleetcord/tools/fleetd.py parse-reports --watch')
+        self.write_lock(pid, '"py.exe" D:\\dsh-fleet\\tools\\fleetd.py parse-reports --watch')
         self.touch_log()
         verdict, _detail = self.wd.probe_watch()
         self.assertEqual(verdict, "unverified")
@@ -123,8 +123,8 @@ class WatchSupervisorTests(unittest.TestCase):
         self.write_pid(pid)
         self.write_lock(
             pid,
-            '"/usr/local/bin/python3" '
-            '"/work/my fleet/tools/fleetd.py" watch --notify lead')
+            '"C:\\Program Files\\Python\\python.exe" '
+            '"D:\\my fleet\\tools\\fleetd.py" watch --notify lead')
         self.touch_log(age=5)
         verdict, _detail = self.wd.probe_watch()
         self.assertEqual(verdict, "alive")

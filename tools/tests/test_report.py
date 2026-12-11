@@ -44,7 +44,7 @@ class ReportTestBase(unittest.TestCase):
             name: getattr(fleetd, name)
             for name in ("HOME", "SESSIONS", "TARGETS_FILE", "SPAWN_PENDING")
         }
-        fleetd.HOME = str(self.root / "fleetcord")
+        fleetd.HOME = str(self.root / "dsh-fleet")
         fleetd.SESSIONS = str(self.root / "sessions")
         fleetd.TARGETS_FILE = str(self.root / "targets.json")
         fleetd.SPAWN_PENDING = str(self.root / "spawn-pending.jsonl")
@@ -174,7 +174,7 @@ class PartialUpdateTests(ReportTestBase):
         return {
             "id": "T01",
             "title": "旧标题",
-            "workspace": "/work/w",
+            "workspace": "D:/w",
             "workerSessionId": "session-worker-1",
             "reporterSessionId": "session-old-reporter",
             "status": "running",
@@ -195,7 +195,7 @@ class PartialUpdateTests(ReportTestBase):
         self.assertEqual(task["acceptance"], {"passed": 2, "failed": 0})
         # Untouched fields survive, including ones this command does not know.
         self.assertEqual(task["title"], "旧标题")
-        self.assertEqual(task["workspace"], "/work/w")
+        self.assertEqual(task["workspace"], "D:/w")
         self.assertEqual(task["workerSessionId"], "session-worker-1")
         self.assertEqual(task["round"], 3)
         self.assertEqual(task["lastEventSeqBySession"], {"session-reporter": 5})

@@ -107,9 +107,7 @@ class PreflightCase(unittest.TestCase):
         git(self.repo, "config", "user.email", "t243@example.com")
         git(self.repo, "config", "user.name", "t243")
         self.write_file("go.mod", "module example.com/t243\n\ngo 1.21\n")
-        self.write_file(".golangci.yml", """run:
-  timeout: 5m
-""")
+        self.write_file(".golangci.yml", "run:\n  timeout: 5m\n")
         self.write_file("a.txt", "one\n")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-q", "-m", "first")
@@ -159,9 +157,8 @@ class PreflightCase(unittest.TestCase):
                 if os.path.isdir(candidate):
                     parts.append(candidate)
         if os.name == "nt":
-            system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or ""
-            if system_root:
-                parts.append(os.path.join(system_root, "System32"))
+            parts.append(os.path.join(
+                os.environ.get("SystemRoot", r"C:\Windows"), "System32"))
         else:
             parts.extend(["/usr/bin", "/bin"])
         return os.pathsep.join(dict.fromkeys(parts))
