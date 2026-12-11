@@ -2,7 +2,12 @@
 # 使用前提：**DSH 已完全退出**（托盘也退），且 desktop profile 已被 DSH 初始化过一次。
 # 用法：右键「使用 PowerShell 运行」，或在终端执行 powershell -File <本文件>
 $ErrorActionPreference = 'Continue'
-$dsh = 'D:\dsh\resources\runtime\cli\bin\dsh.cmd'
+# dsh CLI 的安装位置因安装方式而异：优先环境变量 DSH_CLI，其次 PATH 上的 dsh.cmd。
+$dsh = $env:DSH_CLI
+if (-not $dsh) {
+  $cmd = Get-Command 'dsh.cmd' -ErrorAction SilentlyContinue
+  if ($cmd) { $dsh = $cmd.Source }
+}
 $prof = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
 $repo = Split-Path -Parent $PSScriptRoot
 $fleetcord = Join-Path $repo 'packages\fleetcord'
@@ -11,7 +16,7 @@ $novel = Join-Path $env:USERPROFILE 'Documents\deepseek-harness\default-workspac
 function Fail($msg, $code) { ""; "失败：$msg"; exit $code }
 
 "== 1/4 前置检查 =="
-if (-not (Test-Path $dsh)) { Fail "找不到 dsh 命令：$dsh" 2 }
+if (-not $dsh -or -not (Test-Path $dsh)) { Fail "找不到 dsh 命令：$dsh（可用环境变量 DSH_CLI 指定）" 2 }
 if (Get-Process 'DeepSeek Harness' -ErrorAction SilentlyContinue) {
   Fail "DSH 仍在运行。请从托盘完全退出后再运行本脚本（关窗口不够）。" 3
 }

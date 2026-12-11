@@ -19,6 +19,9 @@ const PORT = 9333;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PROFILE = process.env.FLEET_EDGE_PROFILE || join(HERE, 'edge-profile');
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+// Optional: prefer a page whose URL contains this host/substring (e.g. an
+// internal dev host). Unset -> about:blank, then any page.
+const PAGE_MATCH = process.env.FLEET_EDGE_PAGE_MATCH || '';
 
 async function targets() {
   const r = await fetch(`http://127.0.0.1:${PORT}/json/list`);
@@ -49,7 +52,7 @@ function connect(wsUrl) {
 
 async function pageTarget() {
   const list = await targets();
-  const page = list.find((t) => t.type === 'page' && t.url.includes('10.10.10.205'))
+  const page = (PAGE_MATCH && list.find((t) => t.type === 'page' && t.url.includes(PAGE_MATCH)))
     || list.find((t) => t.type === 'page' && t.url === 'about:blank')
     || list.find((t) => t.type === 'page');
   if (!page) throw new Error('no page target');

@@ -1,6 +1,6 @@
 param(
     [string]$DshHome = $(Join-Path $env:USERPROFILE '.dsh'),
-    [string]$OutDir = 'D:\fleetcord\state\backups',
+    [string]$OutDir = $(Join-Path (Split-Path -Parent $PSScriptRoot) 'state\backups'),
     [int]$Keep = 15
 )
 

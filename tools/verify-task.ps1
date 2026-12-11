@@ -44,12 +44,12 @@
 
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\verify-task.ps1 `
-        -Repo D:\backend\.wt-min -Kind go -OutDir D:\evidence\b1 `
+        -Repo <repo> -Kind go -OutDir <evidence-root>\b1 `
         -TestRun 'TestSearchHostCertHistory' -SkipLint
 
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\verify-task.ps1 `
-        -Repo D:\fofa-frontend-v5\.wt-m1 -Kind frontend -OutDir D:\evidence\f1 `
+        -Repo <repo> -Kind frontend -OutDir <evidence-root>\f1 `
         -SkipTest -SkipLint
 
 .OUTPUTS
