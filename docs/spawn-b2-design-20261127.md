@@ -55,7 +55,7 @@ fleetd <──read── spawn-result.jsonl ──等日志可寻址──> regi
   "cwd": "D:\\dsh-fleet",
   "title": "T16 新子对话",
   "prompt": "任务书正文……",
-  "sessionId": "session-b3943493-4596-4645-9f2f-6a8653886085",
+  "sessionId": "session-00000000-0000-4000-8000-000000000000",
   "createdAt": "2026-11-27T15:11:17+08:00"
 }
 ```
@@ -79,7 +79,7 @@ fleetd <──read── spawn-result.jsonl ──等日志可寻址──> regi
   "id": "spawn-20261127-151117-2018b608",
   "alias": "t16",
   "ok": true,
-  "sessionId": "session-b3943493-4596-4645-9f2f-6a8653886085",
+  "sessionId": "session-00000000-0000-4000-8000-000000000000",
   "title": "T16 新子对话",
   "agentPreset": "danger-full-access",
   "requestedAt": "2026-11-27T15:11:17+08:00",

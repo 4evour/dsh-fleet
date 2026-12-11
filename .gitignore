@@ -37,6 +37,13 @@ Thumbs.db
 *.bak-*
 tools/tests/.coverage
 
+# Fleet runtime state: the live alias table maps real aliases to real session
+# ids, the lock records the writer pid, and `evidence-*` are one-off probe
+# artifacts. They are machine state, never repository content.
+tools/targets.json
+tools/targets.json.lock
+**/evidence-*
+
 # Local dev / test sandboxes (kept from the pre-public layout; the old
 # packages/dsh-fleet/build*/ rules are dead because that package was renamed)
 .test-home/

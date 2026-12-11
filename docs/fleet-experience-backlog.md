@@ -334,7 +334,7 @@ python -m pytest tools/tests -q
 python tools/fleetd.py status | Select-String "^cert-1282c"
 # → cert-1282c  12-10 17:16  last=turn/end  「证书 !1282 五条阻塞（二次接管）」  …   exit 0
 python tools/fleetd.py targets --titles | Select-String "^fe-563b"
-# → fe-563b  session-99bcbceb-…  前端 !563 第4轮 B1响应性+B2超时                exit 0
+# → fe-563b  session-<redacted>…  前端 !563 第4轮 B1响应性+B2超时               exit 0
 
 # 4) 命名：不给 --title 也生成中文标题（dry-run 不产生副作用）
 python tools/fleetd.py spawn t704-probe --cwd D:\fleetcord --prompt "【任务】优化 Fleet 体验：先出问题清单`n【工作区】D:\fleetcord" --dry-run

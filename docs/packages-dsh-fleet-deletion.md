@@ -8,7 +8,7 @@
 
 ## 0. 结论（一句话）
 
-**不是误删，也不是 12-10/12-11 的 worker 干的；是 2026-12-08 18:49:50 由会话 `session-a5812977-cbfd-4f23-85f1-19a092ac0b26` 执行 `Move-Item D:\dsh-fleet\packages\dsh-fleet → D:\dsh-fleet\packages\fleetcord` 的改名动作（dsh-fleet → fleetcord 开源改名的一部分），随后 12-09 09:47 整个工作区被 `robocopy` 复制为 `D:\fleetcord`。旧 git 索引仍跟踪 `packages/dsh-fleet`，所以 `git status` 显示 17 个 `D`；文件内容都在 `packages/fleetcord`（17/17 存在，其中 8 个字节完全相同、9 个是后续更新版），没有丢失。**
+**不是误删，也不是 12-10/12-11 的 worker 干的；是 2026-12-08 18:49:50 由会话 `session-<redacted>` 执行 `Move-Item D:\dsh-fleet\packages\dsh-fleet → D:\dsh-fleet\packages\fleetcord` 的改名动作（dsh-fleet → fleetcord 开源改名的一部分），随后 12-09 09:47 整个工作区被 `robocopy` 复制为 `D:\fleetcord`。旧 git 索引仍跟踪 `packages/dsh-fleet`，所以 `git status` 显示 17 个 `D`；文件内容都在 `packages/fleetcord`（17/17 存在，其中 8 个字节完全相同、9 个是后续更新版），没有丢失。**
 
 ---
 
@@ -94,7 +94,7 @@ Get-Item D:\fleetcord, D:\fleetcord\packages | Select-Object CreationTime, LastW
 L23969 2026-12-08 18:44:25  pwsh  Move-Item $old $new   # 第一次
 L24070 2026-12-08 18:46:16  pwsh  Move-Item $new $old   # 回滚
 L24166 2026-12-08 18:49:50  pwsh  Move-Item $old $new   # 第二次（成功）
-       owner = session-a5812977-cbfd-4f23-85f1-19a092ac0b26
+       owner = session-<redacted>
 L24169 tool/result:
        "  目录 → packages/fleetcord"
        "package.json bytes: 1047  BOM: False"
