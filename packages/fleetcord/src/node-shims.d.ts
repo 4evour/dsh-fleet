@@ -48,4 +48,3 @@ declare const Buffer: {
 
 declare function setInterval(handler: () => void, timeout: number): unknown
 declare function clearInterval(handle: unknown): void
-

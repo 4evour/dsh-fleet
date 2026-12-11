@@ -1196,4 +1196,3 @@ def detect_stalled_workers(fd, tasks, minutes=None, now=None, task_filter=None,
         })
     items.sort(key=lambda item: (-item["ageMinutes"], item["taskId"]))
     return items, skipped
-
